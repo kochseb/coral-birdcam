@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+env/
+
+# Environment variables
+.env
+
+# Snapshots directory for training data
+snapshots/
+
+# OS files
+.DS_Store
+Thumbs.db

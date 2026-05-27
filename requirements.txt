@@ -1,0 +1,7 @@
+opencv-python
+python-dotenv
+numpy
+# Note: tflite-runtime is usually enough for the interpreter,
+# but for Edge TPU support, follow the instructions in the README
+# to install the Edge TPU runtime and optionally pycoral.
+tflite-runtime
