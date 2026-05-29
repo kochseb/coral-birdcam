@@ -81,6 +81,8 @@ Das Skript führt folgende Schritte aus:
 - Speichert Snapshots von Vögeln mit niedriger Konfidenz (< 50%) im Ordner `/snapshots`.
 - **Privacy Blur:** Personen (Class-ID 0) werden automatisch verpixelt, um den Datenschutz zu gewährleisten.
 - **Audio-Muxing:** Streamt optional das Audio der Kamera direkt zu YouTube.
+- **Live-HUD:** Zeigt Wetter, Vogel-Statistiken und System-Metriken (FPS/Latenz) direkt im Stream an.
+- **Hermes Agent:** Bereitet gesammelte Snapshots automatisch für das Re-Training vor (YOLO-Annotationen).
 - Streamt das Ergebnis live zu YouTube via FFmpeg.
 
 ## Konfiguration (Erweitert)
@@ -88,7 +90,20 @@ Das Skript führt folgende Schritte aus:
 In der `.env` können folgende neue Flags gesetzt werden:
 - `ENABLE_AUDIO=true`: Aktiviert das Muxen des RTSP-Audios in den YouTube-Stream.
 - `ENABLE_PRIVACY_BLUR=true`: Aktiviert die automatische Verpixelung von Personen.
+- `ENABLE_HUD=true`: Aktiviert das Info-Overlay im Stream.
+- `WEATHER_API_KEY`: Dein OpenWeatherMap API-Key (optional, sonst Mockup).
+- `CITY_NAME`: Deine Stadt für die Wetteranzeige (Standard: Halle (Saale)).
 - `PERSON_CLASS_ID=0`: Die COCO Class-ID für Personen (Standard: 0).
+
+## Nutzung des Hermes Agenten
+
+Hermes hilft dabei, das Modell kontinuierlich zu verbessern. Er scannt den `/snapshots` Ordner und erstellt Annotationsdateien:
+
+```bash
+python hermes_refiner.py
+```
+
+Dieser Befehl kann auch als Cron-Job (z.B. einmal täglich) eingerichtet werden.
 
 ## Projektstruktur
 

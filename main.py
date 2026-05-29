@@ -7,6 +7,7 @@ import logging
 from datetime import datetime
 from dotenv import load_dotenv
 import tflite_runtime.interpreter as tflite
+import requests
 
 # Logging Setup
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -70,6 +71,67 @@ def apply_privacy_blur(frame, box):
 
     frame[y1:y2, x1:x2] = pixellated
     return frame
+
+class HUDManager:
+    def __init__(self, city_name, api_key, enable_privacy_blur):
+        self.city_name = city_name
+        self.api_key = api_key
+        self.enable_privacy_blur = enable_privacy_blur
+        self.weather_data = "Weather: Loading..."
+        self.last_weather_update = 0
+        self.bird_count = 0
+        self.fps = 0
+        self.tpu_latency = 0
+
+    def update_weather(self):
+        # Update weather every 15 minutes
+        if time.time() - self.last_weather_update > 900:
+            if not self.api_key or "your_" in self.api_key:
+                self.weather_data = f"Weather in {self.city_name}: 18°C, Clear (Mockup)"
+            else:
+                try:
+                    url = f"http://api.openweathermap.org/data/2.5/weather?q={self.city_name}&appid={self.api_key}&units=metric"
+                    response = requests.get(url, timeout=5).json()
+                    temp = response['main']['temp']
+                    desc = response['weather'][0]['description']
+                    self.weather_data = f"Weather: {temp}°C, {desc.capitalize()}"
+                except Exception:
+                    self.weather_data = "Weather: Service unavailable"
+            self.last_weather_update = time.time()
+
+    def draw(self, frame):
+        self.update_weather()
+
+        h, w = frame.shape[:2]
+
+        # Draw semi-transparent background for HUD
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (0, 0), (w, 40), (0, 0, 0), -1)
+        cv2.addWeighted(overlay, 0.5, frame, 0.5, 0, frame)
+
+        # HUD Text
+        padding = 10
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale = 0.5
+        thickness = 1
+        color = (255, 255, 255)
+
+        # 1. Weather
+        cv2.putText(frame, self.weather_data, (padding, 25), font, font_scale, color, thickness)
+
+        # 2. Bird Counter
+        counter_text = f"Birds sighted: {self.bird_count}"
+        cv2.putText(frame, counter_text, (w // 3, 25), font, font_scale, (0, 255, 255), thickness)
+
+        # 3. Privacy Status
+        privacy_text = f"Privacy Filter: {'Active' if self.enable_privacy_blur else 'Off'}"
+        p_color = (0, 255, 0) if self.enable_privacy_blur else (0, 0, 255)
+        cv2.putText(frame, privacy_text, (2 * w // 3, 25), font, font_scale, p_color, thickness)
+
+        # 4. System Info (Bottom Left)
+        cv2.rectangle(frame, (0, h-25), (250, h), (0,0,0), -1)
+        sys_info = f"FPS: {self.fps:.1f} | TPU: {self.tpu_latency:.1f}ms"
+        cv2.putText(frame, sys_info, (padding, h-8), font, 0.4, (200, 200, 200), 1)
 
 class BirdDetector:
     def __init__(self, model_path, confidence_threshold=0.5):
@@ -214,6 +276,9 @@ def main():
 
     enable_audio = os.getenv("ENABLE_AUDIO", "false").lower() == "true"
     enable_privacy_blur = os.getenv("ENABLE_PRIVACY_BLUR", "false").lower() == "true"
+    enable_hud = os.getenv("ENABLE_HUD", "true").lower() == "true"
+    weather_api_key = os.getenv("WEATHER_API_KEY")
+    city_name = os.getenv("CITY_NAME", "Halle (Saale)")
 
     os.makedirs("snapshots", exist_ok=True)
 
@@ -232,18 +297,24 @@ def main():
 
     detector = BirdDetector(model_path, conf_threshold)
     streamer = Streamer(youtube_url, width, height, fps, enable_audio, camera_url)
+    hud = HUDManager(city_name, weather_api_key, enable_privacy_blur)
 
     logger.info("Starting main loop...")
+    last_time = time.time()
     try:
         while True:
+            start_run = time.time()
             if frame is None:
                 frame = video_source.get_frame()
 
             if frame is None:
                 continue
 
+            inf_start = time.time()
             detections = detector.detect(frame)
+            hud.tpu_latency = (time.time() - inf_start) * 1000
 
+            bird_detected_in_frame = False
             for det in detections:
                 box, class_id, score = det
 
@@ -253,6 +324,7 @@ def main():
                     continue # Don't draw box for persons if blurred
 
                 if class_id == bird_class_id:
+                    bird_detected_in_frame = True
                     # Draw bounding box
                     x1, y1, x2, y2 = box
                     cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
@@ -266,7 +338,22 @@ def main():
                         cv2.imwrite(snap_path, frame)
                         logger.info(f"Saved snapshot: {snap_path}")
 
+            if bird_detected_in_frame:
+                hud.bird_count += 1
+
+            # HUD
+            if enable_hud:
+                hud.draw(frame)
+
             streamer.send_frame(frame)
+
+            # FPS Calculation
+            end_run = time.time()
+            dt = end_run - last_time
+            last_time = end_run
+            if dt > 0:
+                hud.fps = 0.9 * hud.fps + 0.1 * (1.0 / dt)
+
             frame = None # Reset frame for next iteration
 
     except KeyboardInterrupt:
