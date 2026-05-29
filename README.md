@@ -79,7 +79,16 @@ Das Skript führt folgende Schritte aus:
 - Lädt das YOLOv11 TFLite-Modell auf den Coral TPU.
 - Erkennt Vögel und zeichnet Bounding Boxes ein.
 - Speichert Snapshots von Vögeln mit niedriger Konfidenz (< 50%) im Ordner `/snapshots`.
+- **Privacy Blur:** Personen (Class-ID 0) werden automatisch verpixelt, um den Datenschutz zu gewährleisten.
+- **Audio-Muxing:** Streamt optional das Audio der Kamera direkt zu YouTube.
 - Streamt das Ergebnis live zu YouTube via FFmpeg.
+
+## Konfiguration (Erweitert)
+
+In der `.env` können folgende neue Flags gesetzt werden:
+- `ENABLE_AUDIO=true`: Aktiviert das Muxen des RTSP-Audios in den YouTube-Stream.
+- `ENABLE_PRIVACY_BLUR=true`: Aktiviert die automatische Verpixelung von Personen.
+- `PERSON_CLASS_ID=0`: Die COCO Class-ID für Personen (Standard: 0).
 
 ## Projektstruktur
 

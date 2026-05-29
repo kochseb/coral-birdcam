@@ -52,6 +52,25 @@ class VideoSource:
         if self.cap:
             self.cap.release()
 
+def apply_privacy_blur(frame, box):
+    x1, y1, x2, y2 = box
+    # Ensure coordinates are within frame
+    h, w = frame.shape[:2]
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(w, x2), min(h, y2)
+
+    roi = frame[y1:y2, x1:x2]
+    if roi.size == 0:
+        return frame
+
+    # Pixellate: downscale and upscale
+    roi_w, roi_h = x2 - x1, y2 - y1
+    temp = cv2.resize(roi, (max(1, roi_w // 15), max(1, roi_h // 15)), interpolation=cv2.INTER_NEAREST)
+    pixellated = cv2.resize(temp, (roi_w, roi_h), interpolation=cv2.INTER_NEAREST)
+
+    frame[y1:y2, x1:x2] = pixellated
+    return frame
+
 class BirdDetector:
     def __init__(self, model_path, confidence_threshold=0.5):
         self.model_path = model_path
@@ -107,15 +126,18 @@ class BirdDetector:
         return detections
 
 class Streamer:
-    def __init__(self, youtube_url, width, height, fps):
+    def __init__(self, youtube_url, width, height, fps, enable_audio=False, camera_url=None):
         self.youtube_url = youtube_url
         self.width = width
         self.height = height
         self.fps = fps
+        self.enable_audio = enable_audio
+        self.camera_url = camera_url
         self.process = None
         self._start_ffmpeg()
 
     def _start_ffmpeg(self):
+        # Input 0: Pipe from Python (Video)
         command = [
             'ffmpeg',
             '-y',
@@ -125,6 +147,14 @@ class Streamer:
             '-s', f"{self.width}x{self.height}",
             '-r', str(self.fps),
             '-i', '-',
+        ]
+
+        # Input 1: RTSP Stream (for Audio)
+        if self.enable_audio and self.camera_url:
+            command += ['-i', self.camera_url]
+
+        # Output configuration
+        command += [
             '-c:v', 'libx264',
             '-preset', 'veryfast',
             '-b:v', '4000k',
@@ -132,10 +162,27 @@ class Streamer:
             '-bufsize', '8000k',
             '-pix_fmt', 'yuv420p',
             '-g', str(self.fps * 2),
+        ]
+
+        if self.enable_audio and self.camera_url:
+            # Map video from input 0 and audio from input 1
+            command += [
+                '-map', '0:v',
+                '-map', '1:a',
+                '-c:a', 'aac',
+                '-b:a', '128k',
+                '-shortest'
+            ]
+        else:
+            # No audio
+            command += ['-an']
+
+        command += [
             '-f', 'flv',
             self.youtube_url
         ]
-        logger.info(f"Starting FFmpeg process for YouTube streaming.")
+
+        logger.info(f"Starting FFmpeg process. Audio enabled: {self.enable_audio}")
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE)
 
     def send_frame(self, frame):
@@ -161,21 +208,37 @@ def main():
     youtube_url = f"rtmp://a.rtmp.youtube.com/live2/{youtube_key}"
     model_path = os.getenv("MODEL_PATH")
     bird_class_id = int(os.getenv("BIRD_CLASS_ID", 14))
+    person_class_id = int(os.getenv("PERSON_CLASS_ID", 0))
     conf_threshold = float(os.getenv("CONFIDENCE_THRESHOLD", 0.5))
     snapshot_threshold = float(os.getenv("SNAPSHOT_THRESHOLD", 0.5))
+
+    enable_audio = os.getenv("ENABLE_AUDIO", "false").lower() == "true"
+    enable_privacy_blur = os.getenv("ENABLE_PRIVACY_BLUR", "false").lower() == "true"
 
     os.makedirs("snapshots", exist_ok=True)
 
     video_source = VideoSource(camera_url)
+
+    # Wait for first valid frame to get dimensions
+    logger.info("Waiting for first valid frame from camera...")
+    frame = None
+    while frame is None:
+        frame = video_source.get_frame()
+        if frame is None:
+            time.sleep(2)
+
     width, height, fps = video_source.get_dimensions()
+    logger.info(f"Stream dimensions: {width}x{height} @ {fps} FPS")
 
     detector = BirdDetector(model_path, conf_threshold)
-    streamer = Streamer(youtube_url, width, height, fps)
+    streamer = Streamer(youtube_url, width, height, fps, enable_audio, camera_url)
 
     logger.info("Starting main loop...")
     try:
         while True:
-            frame = video_source.get_frame()
+            if frame is None:
+                frame = video_source.get_frame()
+
             if frame is None:
                 continue
 
@@ -183,6 +246,11 @@ def main():
 
             for det in detections:
                 box, class_id, score = det
+
+                # Privacy Blur logic (before drawing boxes for birds)
+                if enable_privacy_blur and class_id == person_class_id and score > 0.4:
+                    frame = apply_privacy_blur(frame, box)
+                    continue # Don't draw box for persons if blurred
 
                 if class_id == bird_class_id:
                     # Draw bounding box
@@ -199,6 +267,7 @@ def main():
                         logger.info(f"Saved snapshot: {snap_path}")
 
             streamer.send_frame(frame)
+            frame = None # Reset frame for next iteration
 
     except KeyboardInterrupt:
         logger.info("Stopping...")
