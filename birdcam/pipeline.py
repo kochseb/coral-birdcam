@@ -537,7 +537,9 @@ class BirdcamPipeline:
         self.hud = HUDManager(detector.backend)
         self.tile_mode = tile_mode
         self._frame_index = 0
-        self.streams = StreamRegistry(source.raw_source, city_name) if output_mode == "mjpeg" else None
+        self.streams = (
+            StreamRegistry(source.raw_source, city_name, source.youtube_info) if output_mode == "mjpeg" else None
+        )
         self.city = self.streams.state()["city"] if self.streams else city_name or ""
         self.session = SessionLog()
         self.weather: Weather | None = None
@@ -609,7 +611,7 @@ class BirdcamPipeline:
         self.safe_source = stream.url
         self.city = stream.city
         self._set_weather(self.city)
-        self.streams.complete(stream)
+        self.streams.complete(stream, candidate.youtube_info)
         return frame
 
     def settings(self, changes: dict | None = None) -> dict:

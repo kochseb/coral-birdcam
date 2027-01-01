@@ -8,14 +8,22 @@ import re
 import subprocess
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
-from .sources import redact_source_url, resolve_ytdlp_command
+import requests
+
+from .sources import (
+    VIDEO_ID,
+    WATCH_URL,
+    normalize_youtube_url,
+    redact_source_url,
+    resolve_ytdlp_command,
+)
 
 logger = logging.getLogger(__name__)
 SEARCH_URL = "https://www.youtube.com/results?search_query=live+bird+feeder+cam&sp=EgJAAQ%253D%253D"
-WATCH_URL = "https://www.youtube.com/watch?v="
-WATCH_PATTERN = re.compile(r"https://(?:www\.)?youtube\.com/watch\?v=([A-Za-z0-9_-]{11})")
+OEMBED_URL = "https://www.youtube.com/oembed"
+CUSTOM_TITLE = "YouTube video"
 MAX_STREAMS = 15
 
 
@@ -25,20 +33,41 @@ class Stream:
     title: str
     channel: str = ""
     city: str = ""
+    is_live: bool | None = None
 
 
 PRESETS = (
-    Stream(WATCH_URL + "x10vL6_47Dw", "FeederWatch Ithaca", "Cornell Lab", "Ithaca"),
+    Stream(WATCH_URL + "x10vL6_47Dw", "FeederWatch Ithaca", "Cornell Lab", "Ithaca", is_live=True),
     Stream(
         WATCH_URL + "WtoxxHADnGk",
         "Panama Fruit Feeder",
         "Cornell Lab",
         "El Valle de Anton",
+        is_live=True,
     ),
-    Stream(WATCH_URL + "0xFARCdZ3vA", "Panama Hummingbirds", "Cornell Lab", "Panama City"),
-    Stream(WATCH_URL + "y9t1g8Ike6g", "Gettysburg Bird Feeder Cam", city="Gettysburg"),
-    Stream(WATCH_URL + "JtRWAKUmd2U", "Allen BirdCam South Africa", city="Pretoria"),
+    Stream(WATCH_URL + "0xFARCdZ3vA", "Panama Hummingbirds", "Cornell Lab", "Panama City", is_live=True),
+    Stream(WATCH_URL + "y9t1g8Ike6g", "Gettysburg Bird Feeder Cam", city="Gettysburg", is_live=True),
+    Stream(WATCH_URL + "JtRWAKUmd2U", "Allen BirdCam South Africa", city="Pretoria", is_live=True),
 )
+
+
+def _with_metadata(stream: Stream, data: dict) -> Stream:
+    title = data.get("title")
+    if isinstance(title, str):
+        title = re.sub(r"^(?:🔴\ufe0f?\s*)+", "", title.strip()).strip()
+        if title == stream.url.removeprefix(WATCH_URL):
+            title = None
+    channel = data.get("channel") or data.get("author_name") or data.get("uploader")
+    live = data.get("is_live")
+    if not isinstance(live, bool):
+        status = data.get("live_status")
+        live = status == "is_live" if status else stream.is_live
+    return replace(
+        stream,
+        title=title[:160] if isinstance(title, str) and title else stream.title,
+        channel=channel.strip()[:80] if isinstance(channel, str) and channel.strip() else stream.channel,
+        is_live=live,
+    )
 
 
 def discover_streams() -> list[Stream]:
@@ -59,7 +88,7 @@ def discover_streams() -> list[Stream]:
         if not isinstance(item, dict):
             continue
         video_id, title = item.get("id"), item.get("title")
-        if not isinstance(video_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        if not isinstance(video_id, str) or not VIDEO_ID.fullmatch(video_id):
             continue
         if not isinstance(title, str) or not re.search("bird|feeder|wildlife", title, re.IGNORECASE):
             continue
@@ -69,8 +98,7 @@ def discover_streams() -> list[Stream]:
         ):
             continue
         url = WATCH_URL + video_id
-        channel = item.get("channel") or item.get("uploader") or ""
-        streams.setdefault(url, Stream(url, title.strip()[:160], str(channel)[:80]))
+        streams.setdefault(url, _with_metadata(Stream(url, CUSTOM_TITLE, is_live=True), item))
         if len(streams) >= MAX_STREAMS:
             break
     return list(streams.values())
@@ -79,33 +107,56 @@ def discover_streams() -> list[Stream]:
 class StreamRegistry:
     """Serialize dashboard requests. Only the capture loop completes a switch."""
 
-    def __init__(self, source: str, city: str | None):
+    def __init__(self, source: str, city: str | None, metadata: dict | None = None):
         self._lock = threading.Lock()
         self._streams = list(PRESETS)
-        self._active = self._lookup(redact_source_url(source), city)
+        canonical = normalize_youtube_url(source)
+        if canonical:
+            self._active = self._lookup(canonical, city)
+        else:
+            safe_source = redact_source_url(source)
+            self._active = Stream(safe_source, safe_source, city=city if city is not None else "Halle (Saale)")
         self._pending: Stream | None = None
         self._error = ""
         self._discovering = False
         self._last_search = -float("inf")
 
+        if canonical:
+            self._enrich(metadata)
+
     def _lookup(self, url: str, city: str | None) -> Stream:
-        match = WATCH_PATTERN.fullmatch(url)
-        if not match:
-            # CLI-only sources may be displayed but never added to the allowlist.
-            return Stream(url, url, city=city if city is not None else "Halle (Saale)")
-        canonical = WATCH_URL + match[1]
-        entry = next(
-            (s for s in self._streams if s.url == canonical),
-            Stream(canonical, match[1]),
-        )
-        return Stream(url, entry.title, entry.channel, city or entry.city)
+        entry = next((s for s in self._streams if s.url == url), Stream(url, CUSTOM_TITLE))
+        return replace(entry, city=city or entry.city)
+
+    def _enrich(self, metadata: dict | None) -> None:
+        # Keep curated names for presets. The resolver already has metadata in
+        # most cases, so only missing custom titles/channels need another request.
+        custom = self._active.title == CUSTOM_TITLE
+        if isinstance(metadata, dict):
+            info = _with_metadata(self._active, metadata)
+            self._active = info if custom else replace(self._active, is_live=info.is_live)
+        if custom and (self._active.title == CUSTOM_TITLE or not self._active.channel):
+            threading.Thread(target=self._oembed, args=(self._active,), daemon=True).start()
+
+    def _oembed(self, stream: Stream) -> None:
+        try:
+            response = requests.get(
+                OEMBED_URL, params={"url": stream.url, "format": "json"}, timeout=3, allow_redirects=False
+            )
+            response.raise_for_status()
+            data = response.json()
+            if isinstance(data, dict):
+                with self._lock:
+                    # An earlier request must never rename a different camera.
+                    if self._active is stream:
+                        self._active = _with_metadata(stream, data)
+        except (requests.RequestException, OSError, ValueError):
+            logger.info("YouTube metadata unavailable for %s", stream.url)
 
     def state(self) -> dict:
         with self._lock:
             active = self._active
-            match = WATCH_PATTERN.fullmatch(active.url)
-            canonical = WATCH_URL + match[1] if match else active.url
-            streams = [active] + [s for s in self._streams if s.url != canonical]
+            streams = [active] + [s for s in self._streams if s.url != active.url]
             return {
                 "source": active.url,
                 "city": active.city,
@@ -134,7 +185,7 @@ class StreamRegistry:
             with self._lock:
                 self._streams = streams
                 active = self._active
-                if any(s.url == active.url for s in streams):
+                if active.title == CUSTOM_TITLE and any(s.url == active.url for s in streams):
                     self._active = self._lookup(active.url, active.city)
         except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
             logger.warning("Stream discovery failed, retaining previous streams: %s", exc)
@@ -143,16 +194,15 @@ class StreamRegistry:
                 self._discovering = False
 
     def request_switch(self, url: str, city: str = "") -> bool:
-        # All registry URLs are constructed from validated IDs. Apply the same
-        # exact grammar to every POST, even if a CLI source appears on screen.
-        if not isinstance(url, str) or not WATCH_PATTERN.fullmatch(url):
-            raise ValueError("Expected a public YouTube watch URL")
+        canonical = normalize_youtube_url(url)
+        if not canonical:
+            raise ValueError("Expected a public YouTube video URL")
         if not isinstance(city, str) or len(city) > 100 or not city.isprintable():
             raise ValueError("Invalid city")
         with self._lock:
             if self._pending is not None:
                 return False
-            self._pending = self._lookup(url, city.strip())
+            self._pending = self._lookup(canonical, city.strip())
             self._error = ""
             return True
 
@@ -161,10 +211,11 @@ class StreamRegistry:
         with self._lock:
             return self._pending
 
-    def complete(self, stream: Stream | None) -> None:
+    def complete(self, stream: Stream | None, metadata: dict | None = None) -> None:
         with self._lock:
             if stream:
                 self._active = stream
+                self._enrich(metadata)
             else:
                 self._error = "Could not open stream. Restoring previous camera."
             self._pending = None

@@ -29,13 +29,14 @@ button,a{flex:none;width:42px;text-align:center;line-height:38px;font-size:1.3re
   color:#86e5b3;text-decoration:none;padding:0}
 :is(button,a,select):hover{border-color:#86e5b3}
 :disabled{opacity:.6;cursor:wait}small{display:block;margin-top:.6rem;color:#bdd0c9}
+#notice.error{color:#ffb198}
 </style></head>
 <body><header><h1>Coral Birdcam</h1><output id="status">Connecting…</output></header>
 <img id="feed" src="/stream.mjpg" alt="Live camera feed">
 <footer><span id="weather"></span><span id="backend"></span></footer>
 <div class="controls">
   <div class="camera">
-    <select id="source" aria-label="Live bird stream" disabled><option>Loading streams…</option></select>
+    <select id="source" aria-label="Camera or YouTube video" disabled><option>Loading streams…</option></select>
     <button id="reload" title="Reload live bird streams" aria-label="Reload live bird streams" disabled>↻</button>
     <a id="open" title="Open on YouTube" aria-label="Open on YouTube" target="_blank" rel="noopener noreferrer" hidden>
       <svg width="20" height="20" viewBox="0 0 20 20" style="vertical-align:middle" aria-hidden="true">
@@ -78,7 +79,14 @@ const byId = id => document.getElementById(id);
 const select = byId('source'), reload = byId('reload'), link = byId('open'), feed = byId('feed');
 const classMode = byId('class-mode'), confidence = byId('confidence'), species = byId('species'), tiles = byId('tiles');
 const youtube = /^https:\/\/(www\.)?youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}$/;
+const notice = byId('notice');
 let current, listKey, switching = false, generation = 0, timer, reconnectTimer;
+let previousError = '', errorUntil = 0;
+function showError(message){
+  notice.textContent = message;
+  notice.classList.add('error');
+  errorUntil = Date.now() + 5000;
+}
 function reconnect(){
   clearTimeout(reconnectTimer);
   feed.src = '/stream.mjpg?t=' + Date.now();
@@ -100,12 +108,13 @@ function render(state){
     listKey = key;
     select.replaceChildren();
     for(const s of state.streams){
-      const label = (youtube.test(s.url) ? '🔴 ' : '') + s.title + (s.channel ? ' — ' + s.channel : '');
+      const title = s.title.replace(/^(?:\s*🔴\uFE0F?\s*)+/u, '');
+      const label = (s.is_live ? '🔴 ' : '') + title + (s.channel ? ' — ' + s.channel : '');
       const option = new Option(label, s.url);
       option.dataset.city = s.city;
       select.add(option);
     }
-    select.add(new Option('＋ Custom YouTube Live URL…', 'custom'));
+    select.add(new Option('＋ Custom YouTube URL…', 'custom'));
     select.add(new Option('↻ Reload live bird streams…', 'reload'));
   }
   if(!state.switching) select.value = state.source;
@@ -124,7 +133,12 @@ function render(state){
   tiles.value = state.tile_mode;
   select.disabled = classMode.disabled = confidence.disabled = tiles.disabled = switching;
   reload.disabled = switching || state.discovering;
-  byId('notice').textContent = state.error || (state.discovering ? 'Finding live streams…' : '');
+  if(state.error && state.error !== previousError) showError(state.error);
+  previousError = state.error;
+  if(Date.now() >= errorUntil){
+    notice.classList.remove('error');
+    notice.textContent = switching ? 'Switching camera…' : state.discovering ? 'Finding live streams…' : '';
+  }
 }
 
 async function refresh(action, body){
@@ -133,9 +147,13 @@ async function refresh(action, body){
   if(action){
     select.disabled = reload.disabled = classMode.disabled = confidence.disabled = species.disabled = tiles.disabled = true;
     switching = action === 'source';
-    byId('notice').textContent = action === 'settings' ? 'Updating settings…' :
+    if(switching) previousError = '';
+    errorUntil = 0;
+    notice.classList.remove('error');
+    notice.textContent = action === 'settings' ? 'Updating settings…' :
       switching ? 'Switching camera…' : 'Finding live streams…';
   }
+  let submitted = false;
   try {
     const options = {cache:'no-store', signal:AbortSignal.timeout(action ? 16000 : 5000)};
     if(action){
@@ -147,11 +165,14 @@ async function refresh(action, body){
     const state = await response.json();
     if(request !== generation) return;
     if(!state.streams){
-      byId('notice').textContent = state.error || 'Update failed';
+      showError(state.error || 'Update failed');
       return;
     }
+    submitted = response.ok;
     render(state);
-    if(response.status === 429) byId('notice').textContent = 'Please wait 10 seconds between searches.';
+    if(response.status === 429) showError('Please wait 10 seconds between searches.');
+    else if(response.status === 409) showError('A camera switch is already in progress.');
+    else if(!response.ok && action === 'source') showError(state.error || 'Could not switch camera.');
     const health = await (await fetch('/health.json', {cache:'no-store', signal:AbortSignal.timeout(5000)})).json();
     if(request !== generation) return;
     byId('status').textContent = switching ? 'Switching camera…' : health.status;
@@ -159,7 +180,10 @@ async function refresh(action, body){
     const load = Number.isFinite(health.tpu_load_pct) ? ' · TPU ' + health.tpu_load_pct.toFixed(0) + '%' : '';
     byId('backend').textContent = (health.backend || '') + load;
   } catch {
-    if(request === generation) byId('status').textContent = 'Reconnecting…';
+    if(request === generation){
+      if(action === 'source' && !submitted) showError('Could not switch camera. Check the URL and try again.');
+      byId('status').textContent = 'Reconnecting…';
+    }
   } finally {
     if(request === generation){
       timer = setTimeout(refresh, switching ? 500 : 2000);
@@ -179,12 +203,8 @@ select.onchange = () => {
     reload.click();
   } else if(select.value === 'custom'){
     select.value = current;
-    const url = window.prompt('Public YouTube Live URL (https://www.youtube.com/watch?v=…)')?.trim();
+    const url = window.prompt('YouTube video or live stream URL (watch, youtu.be or /live/)')?.trim();
     if(!url) return;
-    if(!youtube.test(url)){
-      byId('notice').textContent = 'Enter a YouTube watch URL with an 11-character video ID.';
-      return;
-    }
     const city = window.prompt('City for the weather display (optional)')?.trim() || '';
     refresh('source', {url, city});
   } else {

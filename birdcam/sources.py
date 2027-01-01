@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -9,7 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 # Windows OpenCV may cache the native FFmpeg level at import time.
 os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "32" if "--verbose-ffmpeg" in sys.argv else "8")
@@ -23,7 +24,40 @@ _CAPTURE_LOCK = threading.Lock()
 _HTTP_OPTIONS = "http_persistent;0|multiple_requests;0|reconnect;1|reconnect_streamed;1|reconnect_delay_max;5"
 
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff"}
-_YTDLP_HOSTS = ("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "twitch.tv", "www.twitch.tv")
+_YOUTUBE_HOSTS = ("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be")
+_YTDLP_HOSTS = (*_YOUTUBE_HOSTS, "twitch.tv", "www.twitch.tv")
+WATCH_URL = "https://www.youtube.com/watch?v="
+VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+_YOUTUBE_FORMAT = (
+    "best[vcodec^=avc1][height<=720]/bestvideo[vcodec^=avc1][height<=720]/"
+    "best[ext=mp4][height<=720]/best[height<=720]/best"
+)
+
+
+def normalize_youtube_url(url: str) -> str | None:
+    """Rebuild from the ID alone. Never forward a pasted authority, query or fragment."""
+    if not isinstance(url, str) or not url.isprintable() or re.search(r"[\s\\]", url):
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    # Compare the entire authority so credentials, ports and host suffixes fail closed.
+    host = parts.netloc.lower()
+    if parts.scheme != "https" or host not in _YOUTUBE_HOSTS:
+        return None
+    if host == "youtu.be":
+        video_id = parts.path.removeprefix("/")
+    elif parts.path == "/watch":
+        ids = parse_qs(parts.query, keep_blank_values=True).get("v", [])
+        if len(ids) != 1:
+            return None
+        video_id = ids[0]
+    elif parts.path.startswith("/live/"):
+        video_id = parts.path.removeprefix("/live/")
+    else:
+        return None
+    return WATCH_URL + video_id if VIDEO_ID.fullmatch(video_id) else None
 
 
 def redact_source_url(source: str) -> str:
@@ -94,23 +128,43 @@ def resolve_ytdlp_command() -> list[str]:
     return [binary] if binary else [sys.executable, "-m", "yt_dlp"]
 
 
-def resolve_stream_url(source: str) -> str:
-    if not is_web_stream_url(source):
+def resolve_stream_url(source: str, metadata: dict | None = None) -> str:
+    canonical = normalize_youtube_url(source)
+    if not canonical and not is_web_stream_url(source):
         return source
 
     command = resolve_ytdlp_command()
+    if canonical:
+        source = canonical
+        command += ["--no-playlist", "-f", _YOUTUBE_FORMAT]
+        if metadata is not None:
+            # Get the metadata during the same bounded extraction as the media URL.
+            command += ["--print", "birdcam:%(.{title,channel,uploader,is_live,live_status})j"]
+    else:
+        command += ["-f", "best[height<=720]/best"]
     try:
         proc = subprocess.run(
-            command + ["-f", "best[height<=720]/best", "-g", "--", source],
+            command + ["-g", "--", source],
             capture_output=True,
             encoding="utf-8",
             errors="replace",
             check=True,
             timeout=15,
         )
+        video = None
         for line in proc.stdout.splitlines():
-            if line.strip():
-                return line.strip()
+            line = line.strip()
+            if metadata is not None and line.startswith("birdcam:"):
+                try:
+                    info = json.loads(line.removeprefix("birdcam:"))
+                except ValueError:
+                    continue
+                if isinstance(info, dict):
+                    metadata.update(info)
+            elif video is None and re.fullmatch(r"https?://[^/\s]+(?:/\S*)?", line):
+                video = line
+        if video:
+            return video
     except (OSError, subprocess.SubprocessError):
         pass
     raise RuntimeError("yt-dlp could not resolve video stream") from None
@@ -124,6 +178,8 @@ class VideoSource:
         max_backoff: float = 10.0,
     ) -> None:
         self.raw_source = "synthetic" if source is None or str(source).strip() == "" else str(source).strip()
+        self.raw_source = normalize_youtube_url(self.raw_source) or self.raw_source
+        self.youtube_info: dict = {}
         self.reconnect_backoff = reconnect_backoff
         self.max_backoff = max_backoff
         self._current_backoff = reconnect_backoff
@@ -158,7 +214,7 @@ class VideoSource:
             self._resolved_source = int(self.raw_source)
         elif self._web:
             try:
-                self._resolved_source = resolve_stream_url(self.raw_source)
+                self._resolved_source = resolve_stream_url(self.raw_source, self.youtube_info)
                 self._resolved_at = time.monotonic()
             except RuntimeError:
                 logger.warning("Cannot resolve %s", redact_source_url(self.raw_source))

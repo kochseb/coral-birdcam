@@ -54,7 +54,13 @@ from birdcam.pipeline import (
     SessionLog,
     apply_privacy_blur,
 )
-from birdcam.sources import VideoSource, redact_source_url, resolve_ytdlp_command
+from birdcam.sources import (
+    VideoSource,
+    normalize_youtube_url,
+    redact_source_url,
+    resolve_stream_url,
+    resolve_ytdlp_command,
+)
 from birdcam.tracking import Track, Tracker, _spatial_match
 from birdcam.weather import Weather, wmo_label
 from main import build_parser
@@ -761,7 +767,7 @@ def test_low_threshold_nonconsecutive_sighting(tmp_path, monkeypatch):
 def test_discovery_validates_live_results_and_preserves_presets(monkeypatch):
     entries = [
         {"id": "x10vL6_47Dw", "title": "Bird duplicate"},
-        {"id": "0a_bc-DEFG1", "title": "Live hummingbirds", "channel": "Bird Lab"},
+        {"id": "0a_bc-DEFG1", "title": " 🔴 🔴️ Live hummingbirds", "channel": "Bird Lab"},
         {"id": "0a_bc-DEFG1", "title": "Wildlife duplicate"},
         {"id": "0123456789!", "title": "Bad bird ID"},
         {"id": "01234567890", "title": "Traffic"},
@@ -774,6 +780,7 @@ def test_discovery_validates_live_results_and_preserves_presets(monkeypatch):
     monkeypatch.setenv("YTDLP_BIN", "my-tools/yt-dlp")
     result = discover_streams()
     assert result[:5] == list(PRESETS) and len(result) == 6
+    assert result[-1].title == "Live hummingbirds" and result[-1].is_live
     assert result[-1].url == WATCH_URL + "0a_bc-DEFG1" and result[-1].channel == "Bird Lab"
     assert run.call_args.args[0] == [
         "my-tools/yt-dlp",
@@ -879,7 +886,7 @@ def test_dashboard_api_offline(monkeypatch, tmp_path):
         "https://youtube.com.evil/watch?v=x10vL6_47Dw",
         "https://youtube.com@127.0.0.1/",
         PRESETS[0].url + "\n",
-        PRESETS[0].url + "&extra=1",
+        PRESETS[0].url + "&v=EdDdTrahHjI",
         WATCH_URL + "short",
         None,
         [],
@@ -896,7 +903,11 @@ def test_dashboard_api_offline(monkeypatch, tmp_path):
     assert request("POST", "/api/source", {"url": PRESETS[1].url})[0] == 409
     registry.complete(registry.pending)
     assert request("GET", "/api/streams")[1]["streams"][0]["city"] == "Ithaca"
-    assert request("POST", "/api/source", {"url": "https://youtube.com/watch?v=01234567890"})[0] == 202
+    assert request("POST", "/api/source", {"url": "https://youtu.be/01234567890?si=abc"})[0] == 202
+    assert registry.pending.url == WATCH_URL + "01234567890"
+    registry.complete(registry.pending, {"title": "🔴 Katmai", "channel": "Bear Cam", "is_live": False})
+    active = request("GET", "/api/streams")[1]["streams"][0]
+    assert active["title"] == "Katmai" and active["channel"] == "Bear Cam" and not active["is_live"]
     mjpeg.release()
 
 
@@ -936,7 +947,9 @@ def test_unknown_camera_clears_weather(tmp_path, monkeypatch):
     pipeline = pipeline_for(tmp_path, BirdDetector(mock=True), output_mode="mjpeg")
     old_weather = Mock()
     pipeline.weather = old_weather
-    monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url: VideoSource("synthetic"))
+    camera = VideoSource("synthetic")
+    camera.youtube_info = {"title": "Clouds", "channel": "Weather", "is_live": True}
+    monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url: camera)
     pipeline.streams.request_switch(WATCH_URL + "01234567890")
     pipeline._switch_source(pipeline.streams.pending)
     old_weather.close.assert_called_once()
@@ -1469,3 +1482,142 @@ def test_late_species_updates_expired_sighting_without_labeling_bear(tmp_path, m
     finally:
         finish.set()
         pipeline.worker.close()
+
+
+@pytest.mark.parametrize("url", [
+    "https://www.youtube.com/watch?v=EdDdTrahHjI&pp=abc",
+    "https://youtube.com/watch?list=PL123&v=EdDdTrahHjI&t=8",
+    "https://youtu.be/EdDdTrahHjI?si=abc",
+    "https://www.youtube.com/live/EdDdTrahHjI?feature=share",
+    "https://m.youtube.com/watch?v=EdDdTrahHjI",
+    "https://youtube.com/live/EdDdTrahHjI#t=50",
+])
+def test_youtube_paste_normalization(url):
+    expected = WATCH_URL + "EdDdTrahHjI"
+    assert normalize_youtube_url(url) == expected
+    registry = StreamRegistry("synthetic", "")
+    assert registry.request_switch(url, "Katmai")
+    assert registry.pending.url == expected and registry.pending.city == "Katmai"
+
+
+@pytest.mark.parametrize("url", [
+    "https://youtu.be.evil/EdDdTrahHjI",
+    "https://user:secret@www.youtube.com/watch?v=EdDdTrahHjI",
+    "https://youtube.com@127.0.0.1/watch?v=EdDdTrahHjI",
+    "https://127.0.0.1/live/EdDdTrahHjI",
+    "https://[::1]/live/EdDdTrahHjI",
+    "https://[::1/live/EdDdTrahHjI",
+    "https://www.youtube.com:8080/watch?v=EdDdTrahHjI",
+    "http://youtu.be/EdDdTrahHjI",
+    "https://www.youtube.com/playlist?list=EdDdTrahHjI",
+    "https://youtube.com/watch?list=EdDdTrahHjI",
+    "https://youtube.com/watch?v=EdDdTrahHjI%0A",
+    "https://youtube.com/live/EdDdTrahHjI/extra",
+    "https://youtu.be/EdDdTrahHjI!",
+    "https://youtu.be/EdDdTrahHjIx",
+    "https://example.com/watch?v=EdDdTrahHjI",
+    "file:///tmp/EdDdTrahHjI",
+])
+def test_youtube_rejects_unsafe_pastes(url):
+    assert normalize_youtube_url(url) is None
+    registry = StreamRegistry("synthetic", "")
+    with pytest.raises(ValueError):
+        registry.request_switch(url)
+    assert registry.pending is None
+
+
+def test_youtube_h264_selection_and_startup_metadata(monkeypatch, tmp_path):
+    info = {"title": "🔴 🔴 Brooks Falls", "channel": "Katmai", "is_live": False}
+    proc = Mock(return_value=Mock(stdout=(
+        "notice\nfile:///tmp/ignored\n  https://cdn.example/first.mp4  \nhttps://cdn.example/audio\n"
+        "birdcam:" + json.dumps(info) + "\n"
+    )))
+    monkeypatch.setattr("birdcam.sources.subprocess.run", proc)
+    capture = Mock()
+    monkeypatch.setattr("birdcam.sources._open_network_capture", capture)
+    source = VideoSource("https://youtu.be/EdDdTrahHjI?si=abc")
+    capture.assert_called_once_with("https://cdn.example/first.mp4")
+    args = proc.call_args.args[0]
+    assert args[-3:] == ["-g", "--", WATCH_URL + "EdDdTrahHjI"]
+    assert "--no-playlist" in args and "--print" in args and proc.call_args.kwargs["timeout"] == 15
+    assert args[args.index("-f") + 1] == (
+        "best[vcodec^=avc1][height<=720]/bestvideo[vcodec^=avc1][height<=720]/"
+        "best[ext=mp4][height<=720]/best[height<=720]/best"
+    )
+    pipe = BirdcamPipeline(source, BirdDetector(mock=True), output_mode="mjpeg", city_name="Katmai",
+                           data_dir=tmp_path, snapshots_dir=tmp_path / "shots")
+    state = pipe.streams.state()
+    assert state["source"] == pipe.safe_source == WATCH_URL + "EdDdTrahHjI"
+    active = state["streams"][0]
+    assert active["title"] == "Brooks Falls" and active["channel"] == "Katmai"
+    assert active["is_live"] is False
+    proc.return_value.stdout = "warning\nfile:///tmp/ignored\n"
+    with pytest.raises(RuntimeError, match="yt-dlp"):
+        resolve_stream_url(source.raw_source)
+
+
+@pytest.mark.parametrize("switch_again", [False, True])
+def test_custom_youtube_oembed_background_and_stale_results(monkeypatch, tmp_path, switch_again):
+    started, release = threading.Event(), threading.Event()
+    threads = []
+
+    def get(url, **kwargs):
+        threads.append(threading.current_thread())
+        started.set()
+        release.wait(3)
+        response = Mock()
+        response.json.return_value = {"title": "🔴🔴 Bear Cave", "author_name": "Katmai", "is_live": True}
+        return response
+
+    fetch = Mock(side_effect=get)
+    monkeypatch.setattr("birdcam.discovery.requests.get", fetch)
+    monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url: VideoSource("synthetic"))
+    monkeypatch.setattr("birdcam.pipeline.Weather", Mock())
+    pipeline = pipeline_for(tmp_path, BirdDetector(mock=True), output_mode="mjpeg")
+    registry = pipeline.streams
+    assert registry.request_switch("https://www.youtube.com/live/EdDdTrahHjI?feature=share", "Alaska")
+    try:
+        assert pipeline._switch_source(registry.pending) is not None
+        assert started.wait(1)
+        assert registry.state()["streams"][0]["title"] != "EdDdTrahHjI"
+        assert not registry.state()["switching"]
+        if switch_again:
+            assert registry.request_switch(PRESETS[0].url)
+            pipeline._switch_source(registry.pending)
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(2)
+    fetch.assert_called_once_with(
+        "https://www.youtube.com/oembed", params={"url": WATCH_URL + "EdDdTrahHjI", "format": "json"},
+        timeout=3, allow_redirects=False,
+    )
+    active = registry.state()["streams"][0]
+    if switch_again:
+        assert active["title"] == PRESETS[0].title
+    else:
+        assert (active["title"], active["channel"], active["city"]) == ("Bear Cave", "Katmai", "Alaska")
+        assert active["is_live"] is True
+
+
+def test_youtube_metadata_timeout_keeps_video_available(monkeypatch):
+    started = threading.Event()
+    threads = []
+
+    def timeout(*args, **kwargs):
+        threads.append(threading.current_thread())
+        started.set()
+        raise TimeoutError
+
+    monkeypatch.setattr("birdcam.discovery.requests.get", timeout)
+    registry = StreamRegistry("https://m.youtube.com/watch?v=EdDdTrahHjI", "Katmai", {
+        "title": "EdDdTrahHjI", "channel": "Nature", "live_status": "was_live",
+    })
+    assert started.wait(1)
+    threads[0].join(2)
+    assert not threads[0].is_alive()
+    state = registry.state()
+    assert state["source"] == WATCH_URL + "EdDdTrahHjI" and not state["error"]
+    active = state["streams"][0]
+    assert active["title"] == "YouTube video" and active["channel"] == "Nature"
+    assert active["is_live"] is False
