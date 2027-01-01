@@ -1,6 +1,6 @@
-import os
 import glob
 import logging
+import os
 
 # Logging Setup
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')

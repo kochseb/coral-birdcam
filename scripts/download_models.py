@@ -5,6 +5,7 @@ import logging
 import os
 import sys
 import urllib.request
+from http.client import HTTPException
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -41,7 +42,7 @@ def download_file(url: str, dest: str, timeout: int = 30) -> bool:
         os.replace(tmp_dest, dest)
         logger.info("Downloaded %s (%d bytes)", dest, size)
         return True
-    except Exception as exc:
+    except (HTTPException, OSError, ValueError) as exc:
         if os.path.exists(tmp_dest):
             os.remove(tmp_dest)
         logger.warning("Could not download %s: %s", url, exc)
