@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import csv
 import io
 import json
 import logging
 import os
+import re
 import runpy
 import sys
 import threading
@@ -49,6 +51,7 @@ from birdcam.pipeline import (
     BirdcamPipeline,
     DashboardHTTPServer,
     MJPEGServer,
+    SessionLog,
     apply_privacy_blur,
 )
 from birdcam.sources import VideoSource, redact_source_url, resolve_ytdlp_command
@@ -354,7 +357,7 @@ def test_species_contract(tmp_path, monkeypatch, dtype, zp, caplog, device):
 def test_track_votes_events_and_hold(tmp_path, monkeypatch):
     detector = BirdDetector(mock=True)
     pipeline = pipeline_for(tmp_path, detector, classifier=Mock(enabled=True, backend="cpu"))
-    monkeypatch.setattr(pipeline.worker, "update", Mock())
+    monkeypatch.setattr(pipeline.worker, "update", Mock(return_value=[]))
     frame = np.zeros((200, 200, 3), np.uint8)
     pipeline.process_frame(frame)
     pipeline.process_frame(frame)
@@ -817,6 +820,14 @@ def test_dashboard_api_offline(monkeypatch, tmp_path):
     assert code == 200 and state["city"] == "Berlin"
     assert state["confidence"] == 0.33 and state["species_threshold"] == 0.30
     assert state["tile_mode"] == "auto"
+    assert state["class_mode"] == "birds"
+    for mode in ("wildlife", "all", "birds"):
+        code, changed = request("POST", "/api/settings", {"class_mode": mode})
+        assert code == 200 and changed["class_mode"] == mode
+        for path in ("/api/streams", "/health.json"):
+            assert request("GET", path)[1]["class_mode"] == mode
+    assert request("POST", "/api/settings", {"class_mode": "person", "confidence": 0.6})[0] == 400
+    assert pipeline.class_mode == "birds" and detector.confidence_threshold == 0.33
     assert state["species_available"] and state["species_enabled"]
     assert state["species_backend"] == "edgetpu"
     code, paused = request("POST", "/api/settings", {"species_enabled": False})
@@ -875,8 +886,13 @@ def test_dashboard_api_offline(monkeypatch, tmp_path):
     ]:
         assert request("POST", "/api/source", {"url": url})[0] == 400
         assert registry.pending is None
+    pipeline.worker.last_top = ("Finch", 0.45)
+    mjpeg.update_health(pipeline._health("live"))
+    assert request("GET", "/health.json")[1]["last_top_species"] == "Finch"
     code, state = request("POST", "/api/source", {"url": PRESETS[0].url})
     assert code == 202 and state["switching"] and registry.pending.city == "Ithaca"
+    pending = request("GET", "/health.json")[1]
+    assert pending["last_top_species"] is pending["last_top_species_conf"] is None
     assert request("POST", "/api/source", {"url": PRESETS[1].url})[0] == 409
     registry.complete(registry.pending)
     assert request("GET", "/api/streams")[1]["streams"][0]["city"] == "Ithaca"
@@ -1230,3 +1246,226 @@ def test_no_species_model_cannot_be_enabled(tmp_path):
 def test_tpu_top_reports_active_species_backend(backend, expected):
     line = tpu_top.render({"species_backend": backend, "species_ms": 6.8, "cpu_species_ms": 1800})
     assert expected in line and "1800" not in line
+
+
+def test_last_species_hud_and_hot_switch(monkeypatch, tmp_path):
+    classifier = Mock(enabled=True, backend="cpu")
+    classifier.classify_crop.side_effect = [("Low", 0.09), ("White-necked Jacobin", 0.26), ("Weak", 0.14), None]
+    pipeline = pipeline_for(tmp_path, BirdDetector(mock=True), classifier=classifier, output_mode="mjpeg")
+    pipeline.enable_hud = True
+    frame = np.full((480, 1280, 3), 160, np.uint8)
+    put = Mock(wraps=cv2.putText)
+    monkeypatch.setattr(cv2, "putText", put)
+    monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url: VideoSource("synthetic"))
+    monkeypatch.setattr("birdcam.pipeline.Weather", Mock())
+    pipeline._mjpeg = Mock()
+
+    def render():
+        put.reset_mock()
+        out, _ = pipeline.process_frame(frame)
+        pipeline.worker.jobs.join()
+        labels = [c.args[1] for c in put.call_args_list if c.args[1].startswith("Last:")]
+        if labels:
+            assert 20 < out[-12, -30, 0] < 160
+        else:
+            assert np.all(out[-33:, -300:] == 160)
+        return labels
+
+    try:
+        assert render() == []
+        track = pipeline.tracker.tracks[1]
+        track.last_job = -float("inf")
+        assert render() == []  # Low score never qualifies.
+        track.last_job = -float("inf")
+        assert render() == ["Last: White-necked Jacobin 26%"]
+        assert render() == ["Last: White-necked Jacobin 26%"]
+        assert pipeline.streams.request_switch(PRESETS[1].url)
+        pipeline._switch_source(pipeline.streams.pending)
+        switching = pipeline._mjpeg.update_health.call_args.args[0]
+        assert switching["last_top_species"] is switching["last_top_species_conf"] is None
+        assert render() == []
+        pipeline.worker.last_hit = ("Finch", 0.72)
+        pipeline.settings({"species_enabled": False})
+        assert render() == []
+        assert pipeline._health("live")["last_top_species"] is None
+    finally:
+        pipeline.worker.close()
+
+
+def test_session_csv_download_and_enrichment(tmp_path, monkeypatch):
+    server = Mock()
+    monkeypatch.setattr("birdcam.pipeline.DashboardHTTPServer", server)
+    monkeypatch.setattr("birdcam.pipeline.Weather", Mock())
+    detector = BirdDetector(mock=True)
+    classifier = Mock(enabled=True, backend="cpu")
+    pipeline = pipeline_for(tmp_path, detector, output_mode="mjpeg", city_name="Zürich, CH", classifier=classifier)
+    monkeypatch.setattr(pipeline.streams, "refresh", Mock())
+    monkeypatch.setattr(pipeline.worker, "update", Mock(return_value=[]))
+    pipeline._init_output(320, 180, 30)
+    handler = server.call_args.args[1]
+    frame = np.zeros((180, 320, 3), np.uint8)
+
+    def download():
+        sock = Mock()
+        sock.makefile.return_value = io.BytesIO(b"GET /api/session.csv HTTP/1.0\r\n\r\n")
+        handler(sock, ("127.0.0.1", 1), server)
+        head, payload = b"".join(c.args[0] for c in sock.sendall.call_args_list).split(b"\r\n\r\n", 1)
+        assert b"200 OK" in head and b"Content-Type: text/csv; charset=utf-8" in head
+        assert re.search(rb'Content-Disposition: attachment; filename="coral_birdcam_session_\d{8}_\d{6}\.csv"', head)
+        assert f"Content-Length: {len(payload)}".encode() in head
+        reader = csv.DictReader(io.StringIO(payload.decode("utf-8")))
+        assert reader.fieldnames == [
+            "timestamp_utc", "source_url", "city", "track_id", "class_label", "det_confidence",
+            "species", "species_confidence", "x1", "y1", "x2", "y2",
+        ]
+        return list(reader)
+
+    def detect(score):
+        det = Detection(15, "bird", score, (10, 30, 120, 110))
+        detector.detect = Mock(return_value=DetectionResult([det], 1, "mock"))
+        pipeline.process_frame(frame)
+
+    detect(0.82)
+    assert download() == []
+    detect(0.61)
+    first, = download()
+    assert first["timestamp_utc"].endswith("+00:00")
+    assert first["city"] == "Zürich, CH" and first["source_url"] == "synthetic"
+    assert first["track_id"] == "1" and first["class_label"] == "bird"
+    assert [first[k] for k in ("x1", "y1", "x2", "y2")] == ["10", "30", "120", "110"]
+    assert first["species"] == first["species_confidence"] == ""
+    assert first["det_confidence"] == "0.82"
+    track = pipeline.tracker.tracks[1]
+    track.votes.append(("House Finch", 0.4))
+    detect(0.94)
+    assert download()[0]["species"] == "House Finch"
+    track.votes.append(("House Finch", 0.8))
+    detect(0.74)
+    track.votes.append(("Other", 0.35))
+    detect(0.69)
+    row, = download()
+    assert row["timestamp_utc"] == first["timestamp_utc"]
+    assert float(row["species_confidence"]) == pytest.approx(0.60) and row["det_confidence"] == "0.94"
+    monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url: VideoSource("synthetic"))
+    pipeline._switch_source(PRESETS[0])
+    detect(0.8)
+    detect(0.8)
+    previous, current = download()
+    assert previous == row and current["track_id"] == "2"
+    assert current["city"] == "Ithaca" and current["source_url"] == PRESETS[0].url
+    pipeline._mjpeg.release()
+
+
+def test_session_bound_and_safe_cells(tmp_path):
+    pipeline = pipeline_for(tmp_path, BirdDetector(mock=True), city_name="=1+2")
+    pipeline.session = SessionLog(limit=2)
+    for key in range(1, 4):
+        track = Track(key, (0, 0, 80, 80), 0.8, 15, 0, 1, hits=2)
+        pipeline._log_track(track, track.display(0.3))
+    rows = list(csv.DictReader(io.StringIO(pipeline.session.csv_bytes().decode())))
+    assert [r["track_id"] for r in rows] == ["2", "3"]
+    assert rows[-1]["city"] == "'=1+2"
+
+
+def test_class_modes_privacy_and_bird_only_worker(tmp_path, monkeypatch):
+    detector = BirdDetector(mock=True, confidence_threshold=0.75)
+    classifier = Mock(enabled=True, backend="cpu")
+    classifier.classify_crop.return_value = ("Finch", 0.72)
+    pipeline = pipeline_for(tmp_path, detector, enable_privacy_blur=True, classifier=classifier)
+    frame = np.arange(160 * 480 * 3, dtype=np.uint8).reshape(160, 480, 3)
+    detections = [
+        Detection(22, " Bear ", 0.84, (10, 60, 110, 150)),
+        Detection(4, "airplane", 0.76, (130, 60, 230, 150)),
+        Detection(0, " PERSON ", 0.61, (360, 20, 470, 140)),
+    ]
+    detector.detect = lambda _: DetectionResult(detections, 2, "mock")
+    put = Mock(wraps=cv2.putText)
+    monkeypatch.setattr(cv2, "putText", put)
+
+    def render(mode, expected):
+        pipeline.settings({"class_mode": mode})
+        for _ in range(2):
+            put.reset_mock()
+            out, _ = pipeline.process_frame(frame)
+            pipeline.worker.jobs.join()
+            assert {c.args[1] for c in put.call_args_list} == expected
+            blurred = apply_privacy_blur(frame.copy(), (360, 20, 470, 140))
+            assert np.array_equal(out[:, 360:], blurred[:, 360:])
+        return out
+
+    try:
+        render("birds", set())
+        out = render("wildlife", {"bear 84%"})
+        assert tuple(out[60, 70]) == (0, 191, 255)
+        render("all", {"bear 84%", "airplane 76%"})
+        classifier.classify_crop.assert_not_called()
+        detections.append(Detection(15, "bird", 0.91, (245, 60, 340, 150)))
+        pipeline.process_frame(frame)
+        pipeline.worker.jobs.join()
+        out = render("birds", {"Finch 72%"})
+        assert tuple(out[60, 300]) == (0, 255, 0)
+        classifier.classify_crop.assert_called_once()
+        assert np.array_equal(classifier.classify_crop.call_args.args[0], crop_bird(frame, detections[-1].bbox_xyxy))
+        rows = list(csv.DictReader(io.StringIO(pipeline.session.csv_bytes().decode())))
+        assert [row["class_label"] for row in rows] == ["bear", "airplane", "bird"]
+        assert [row["species"] for row in rows] == ["", "", "Finch"]
+        assert "person" not in Path(pipeline.jsonl_path).read_text().lower()
+    finally:
+        pipeline.worker.close()
+
+
+def test_class_consistent_tracking_and_spatial_fallback():
+    tracker = Tracker(0.65)
+    box = (0, 0, 100, 100)
+    bear = Detection(22, "bear", 0.94, box)
+    bird = Detection(15, "bird", 0.71, box)
+    tracker.update([bear], 0)
+    assert _spatial_match(box, tracker.tracks) is None
+    tracker.update([bird, bear], 0.1)
+    assert [t.class_label for t in tracker.tracks.values()] == ["bear", "bird"]
+    assert _spatial_match(box, tracker.tracks).track_id == 2
+    tracker.update([bird], 0.2)
+    assert [t.hits for t in tracker.tracks.values()] == [2, 2]
+
+
+def test_class_mode_cli_and_coco_labels(monkeypatch):
+    monkeypatch.delenv("DRAW_ALL_CLASSES", raising=False)
+    parser = build_parser()
+    assert parser.parse_args([]).class_mode == "birds"
+    assert parser.parse_args(["--draw-all"]).class_mode == "all"
+    assert parser.parse_args(["--class-mode", "wildlife"]).class_mode == "wildlife"
+    for layout, bear in (("ssd", 22), ("yolo", 21)):
+        labels = load_labels(None, layout)
+        assert labels[bear] == "bear" and labels[4] == "airplane"
+        assert len(set(labels.values()) - {"n/a"}) == 80
+
+
+def test_late_species_updates_expired_sighting_without_labeling_bear(tmp_path, monkeypatch):
+    finish = threading.Event()
+
+    def classify(crop):
+        finish.wait(timeout=3)
+        return ("House Finch", 0.74)
+
+    classifier = Mock(enabled=True, backend="cpu", classify_crop=classify)
+    detector = BirdDetector(mock=True)
+    pipeline = pipeline_for(tmp_path, detector, classifier=classifier, class_mode="wildlife")
+    now = [0.0]
+    monkeypatch.setattr("birdcam.pipeline.time.monotonic", lambda: now[0])
+    frame = np.zeros((200, 200, 3), np.uint8)
+    try:
+        pipeline.process_frame(frame)
+        pipeline.process_frame(frame)
+        box = pipeline.tracker.tracks[1].bbox_xyxy
+        finish.set()
+        pipeline.worker.jobs.join()
+        now[0] = 1.8
+        detector.detect = lambda _: DetectionResult([Detection(22, "bear", 0.9, box)], 2, "mock")
+        pipeline.process_frame(frame)
+        assert not pipeline.tracker.tracks[2].votes
+        row, = csv.DictReader(io.StringIO(pipeline.session.csv_bytes().decode()))
+        assert row["track_id"] == "1" and row["species"] == "House Finch"
+        assert row["species_confidence"] == "0.74"
+    finally:
+        finish.set()
+        pipeline.worker.close()

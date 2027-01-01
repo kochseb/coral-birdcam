@@ -10,13 +10,15 @@ header,footer{justify-content:space-between;flex-wrap:wrap}
 h1{font-size:1.45rem;margin:0}output{color:#86e5b3}
 img{display:block;width:100%;min-height:120px;border-radius:12px;background:#080b09;margin:1.4rem 0}
 footer{color:#bdd0c9}.controls{margin-top:1rem;gap:.5rem;flex-wrap:wrap}
-.camera,.settings{display:flex;align-items:center;gap:.5rem;min-width:0}
-.camera{flex:1 1 19rem}.settings{flex:1 1 39rem;flex-wrap:wrap}
+.camera,.scope,.settings{display:flex;align-items:center;gap:.5rem;min-width:0}
+.camera{flex:2 1 24rem}.scope{flex:1 1 21rem}.settings{flex:1 1 100%;flex-wrap:wrap}
+#class-mode{flex:1;max-width:none}
+#csv{width:auto;padding:0 .8rem;font-size:.95rem;font-weight:600}
 #source{flex:1;max-width:none}#tiles{flex:none}
 #confidence,#species{flex:1 1 14rem;max-width:none}
 #species.unavailable{cursor:default}
 @media(max-width:680px){
-  .settings select{font-size:.875rem;padding:0 .4rem}
+  .controls select{font-size:.875rem;padding:0 .4rem}
   #confidence{flex-basis:100%}#species{flex-basis:12rem}
 }
 @media(max-width:340px){#tiles{flex:1 1 100%}}
@@ -40,6 +42,14 @@ button,a{flex:none;width:42px;text-align:center;line-height:38px;font-size:1.3re
         <path d="M4 16L16 4M5 4H16V15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
     </a>
+  </div>
+  <div class="scope">
+    <select id="class-mode" aria-label="Detection scope" disabled>
+      <option value="birds">Detect: Birds</option>
+      <option value="wildlife">Detect: Wildlife (Bears…)</option>
+      <option value="all">Detect: All COCO</option>
+    </select>
+    <a id="csv" href="/api/session.csv" download title="Download session sightings" aria-label="Download session CSV">⬇ CSV</a>
   </div>
   <div class="settings">
     <select id="confidence" aria-label="Detection confidence" disabled>
@@ -66,7 +76,7 @@ button,a{flex:none;width:42px;text-align:center;line-height:38px;font-size:1.3re
 <script>
 const byId = id => document.getElementById(id);
 const select = byId('source'), reload = byId('reload'), link = byId('open'), feed = byId('feed');
-const confidence = byId('confidence'), species = byId('species'), tiles = byId('tiles');
+const classMode = byId('class-mode'), confidence = byId('confidence'), species = byId('species'), tiles = byId('tiles');
 const youtube = /^https:\/\/(www\.)?youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}$/;
 let current, listKey, switching = false, generation = 0, timer, reconnectTimer;
 function reconnect(){
@@ -95,6 +105,7 @@ function render(state){
       option.dataset.city = s.city;
       select.add(option);
     }
+    select.add(new Option('＋ Custom YouTube Live URL…', 'custom'));
     select.add(new Option('↻ Reload live bird streams…', 'reload'));
   }
   if(!state.switching) select.value = state.source;
@@ -109,8 +120,9 @@ function render(state){
   if(!state.species_enabled) species.value = 'off';
   species.classList.toggle('unavailable', !state.species_available);
   species.disabled = switching || !state.species_available;
+  classMode.value = state.class_mode;
   tiles.value = state.tile_mode;
-  select.disabled = confidence.disabled = tiles.disabled = switching;
+  select.disabled = classMode.disabled = confidence.disabled = tiles.disabled = switching;
   reload.disabled = switching || state.discovering;
   byId('notice').textContent = state.error || (state.discovering ? 'Finding live streams…' : '');
 }
@@ -119,7 +131,7 @@ async function refresh(action, body){
   clearTimeout(timer);
   const request = ++generation;
   if(action){
-    select.disabled = reload.disabled = confidence.disabled = species.disabled = tiles.disabled = true;
+    select.disabled = reload.disabled = classMode.disabled = confidence.disabled = species.disabled = tiles.disabled = true;
     switching = action === 'source';
     byId('notice').textContent = action === 'settings' ? 'Updating settings…' :
       switching ? 'Switching camera…' : 'Finding live streams…';
@@ -154,6 +166,7 @@ async function refresh(action, body){
     }
   }
 }
+classMode.onchange = () => refresh('settings', {class_mode:classMode.value});
 confidence.onchange = () => refresh('settings', {confidence:Number(confidence.value)});
 species.onchange = () => refresh('settings', species.value === 'off'
   ? {species_enabled:false}
@@ -164,6 +177,16 @@ select.onchange = () => {
   if(select.value === 'reload'){
     select.value = current;
     reload.click();
+  } else if(select.value === 'custom'){
+    select.value = current;
+    const url = window.prompt('Public YouTube Live URL (https://www.youtube.com/watch?v=…)')?.trim();
+    if(!url) return;
+    if(!youtube.test(url)){
+      byId('notice').textContent = 'Enter a YouTube watch URL with an 11-character video ID.';
+      return;
+    }
+    const city = window.prompt('City for the weather display (optional)')?.trim() || '';
+    refresh('source', {url, city});
   } else {
     refresh('source', {url:select.value, city:select.selectedOptions[0].dataset.city});
   }

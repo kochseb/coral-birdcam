@@ -15,20 +15,30 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_COCO_80_LABELS: dict[int, str] = {
-    0: "person",
-    14: "bird",
-    15: "cat",
-    16: "dog",
-}
+# SSD retains gaps in the original COCO category IDs. YOLO uses contiguous IDs.
+_COCO = (
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat",
+    "traffic light", "fire hydrant", "n/a", "stop sign", "parking meter", "bench", "bird",
+    "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe", "n/a",
+    "backpack", "umbrella", "n/a", "n/a", "handbag", "tie", "suitcase", "frisbee", "skis",
+    "snowboard", "sports ball", "kite", "baseball bat", "baseball glove", "skateboard",
+    "surfboard", "tennis racket", "bottle", "n/a", "wine glass", "cup", "fork", "knife",
+    "spoon", "bowl", "banana", "apple", "sandwich", "orange", "broccoli", "carrot", "hot dog",
+    "pizza", "donut", "cake", "chair", "couch", "potted plant", "bed", "n/a", "dining table",
+    "n/a", "n/a", "toilet", "n/a", "tv", "laptop", "mouse", "remote", "keyboard", "cell phone",
+    "microwave", "oven", "toaster", "sink", "refrigerator", "n/a", "book", "clock", "vase",
+    "scissors", "teddy bear", "hair drier", "toothbrush",
+)
+DEFAULT_COCO_90_LABELS = dict(enumerate(_COCO))
+DEFAULT_COCO_80_LABELS = dict(enumerate(name for name in _COCO if name != "n/a"))
+WILDLIFE = {"bird", "bear", "cat", "dog", "horse", "sheep", "cow", "elephant", "zebra", "giraffe"}
 
-DEFAULT_COCO_90_LABELS: dict[int, str] = {
-    0: "person",
-    14: "bench",
-    15: "bird",
-    16: "cat",
-    17: "dog",
-}
+
+def trackable(label: str, mode: str) -> bool:
+    label = label.strip().lower()
+    if label in ("person", "n/a", ""):
+        return False
+    return label == "bird" or mode == "all" or (mode == "wildlife" and label in WILDLIFE)
 
 
 @dataclass(frozen=True)
@@ -101,6 +111,8 @@ def load_labels(labels_path: str | None, layout: str = "yolo") -> dict[int, str]
                 parsed[int(parts[0])] = parts[1].strip()
             else:
                 parsed[idx] = line
+    if layout == "yolo" and parsed == DEFAULT_COCO_90_LABELS:
+        return fallback
     return parsed or fallback
 
 

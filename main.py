@@ -87,11 +87,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=float(os.getenv("CONFIDENCE_THRESHOLD", "0.28")),
     )
-    parser.add_argument(
-        "--draw-all",
-        action="store_true",
-        default=os.getenv("DRAW_ALL_CLASSES", "false").lower() == "true",
-        help="Draw bounding boxes for all non-person classes",
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument(
+        "--class-mode", choices=["birds", "wildlife", "all"],
+        default="all" if os.getenv("DRAW_ALL_CLASSES", "false").lower() == "true" else "birds",
+    )
+    scope.add_argument(
+        "--draw-all", dest="class_mode", action="store_const", const="all", help="Alias for --class-mode all"
     )
     return parser
 
@@ -141,7 +143,7 @@ def main() -> None:
         youtube_stream_key=os.getenv("YOUTUBE_STREAM_KEY"),
         city_name=args.city,
         log_interval_sec=float(os.getenv("LOG_INTERVAL_SEC", "5.0")),
-        draw_all_classes=args.draw_all,
+        class_mode=args.class_mode,
         tile_mode=args.tile_mode,
     )
     processed = pipeline.run(max_frames=args.max_frames)

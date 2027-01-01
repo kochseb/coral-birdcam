@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import csv
+import io
 import json
 import logging
 import math
@@ -8,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,11 +21,17 @@ import cv2
 import numpy as np
 
 from .classifier import BirdSpeciesClassifier
-from .detector import BirdDetector, Detection, DetectionResult, _nms_detections
+from .detector import (
+    BirdDetector,
+    Detection,
+    DetectionResult,
+    _nms_detections,
+    trackable,
+)
 from .discovery import Stream, StreamRegistry
 from .metrics import InferenceMetrics
 from .sources import VideoSource, redact_source_url
-from .tracking import SpeciesWorker, Track, Tracker
+from .tracking import SpeciesWorker, Track, TrackDisplay, Tracker
 from .weather import Weather
 
 logger = logging.getLogger(__name__)
@@ -58,9 +67,10 @@ def detect_tiled(
     return DetectionResult(_nms_detections(detections), round(latency, 3), full.backend)
 
 
-def _draw_detection_box(frame: np.ndarray, det: Detection) -> None:
+def _draw_detection_box(frame: np.ndarray, det: TrackDisplay) -> None:
     x1, y1, x2, y2 = det.bbox_xyxy
-    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 3)
+    color = (0, 255, 0) if det.class_label == "bird" else (0, 191, 255)
+    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 3)
     font, scale, thickness = cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2
     width = max(1, frame.shape[1] - 12)
     text = det.text
@@ -76,7 +86,7 @@ def _draw_detection_box(frame: np.ndarray, det: Detection) -> None:
     cv2.rectangle(frame, (left, top), (left + tw + 10, top + line_h * len(lines)), (0, 0, 0), -1)
     for i, line in enumerate(lines):
         origin = (left + 5, top + i * line_h + th + 4)
-        cv2.putText(frame, line, origin, font, scale, (0, 255, 0), thickness)
+        cv2.putText(frame, line, origin, font, scale, color, thickness)
 
 
 def apply_privacy_blur(frame: np.ndarray, box: tuple[int, int, int, int] | list[int]) -> np.ndarray:
@@ -96,6 +106,55 @@ def apply_privacy_blur(frame: np.ndarray, box: tuple[int, int, int, int] | list[
     return frame
 
 
+class SessionLog:
+    """One mutable row per confirmed track. Track IDs survive camera changes."""
+
+    fields = (
+        "timestamp_utc", "source_url", "city", "track_id", "class_label", "det_confidence",
+        "species", "species_confidence", "x1", "y1", "x2", "y2",
+    )
+
+    def __init__(self, limit: int = 10_000):
+        self._rows: OrderedDict[int, dict] = OrderedDict()
+        self._lock = threading.Lock()
+        self._limit = limit
+
+    def record(self, track: Track, source: str, city: str, species: tuple[str, float] | None):
+        with self._lock:
+            if not track.sighting_logged:
+                x1, y1, x2, y2 = track.bbox_xyxy
+                self._rows[track.track_id] = {
+                    "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                    "source_url": source, "city": city, "track_id": track.track_id,
+                    "class_label": track.class_label, "det_confidence": track.peak_confidence,
+                    "species": None, "species_confidence": None, "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+                }
+                if len(self._rows) > self._limit:
+                    self._rows.popitem(last=False)
+            row = self._rows.get(track.track_id)
+            if row is not None:
+                row["det_confidence"] = track.peak_confidence
+                if species and species[1] > (row["species_confidence"] or 0):
+                    row["species"], row["species_confidence"] = species
+
+    @staticmethod
+    def _cell(value):
+        # A city or custom label can otherwise be interpreted as a spreadsheet formula.
+        if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+            return "'" + value
+        return value
+
+    def csv_bytes(self) -> bytes:
+        with self._lock:
+            rows = [row.copy() for row in self._rows.values()]
+        buffer = io.StringIO(newline="")
+        writer = csv.writer(buffer)
+        writer.writerow(self.fields)
+        for row in rows:
+            writer.writerow(self._cell(row[key]) for key in self.fields)
+        return buffer.getvalue().encode("utf-8")
+
+
 class HUDManager:
     def __init__(self, backend: str):
         self.backend = backend
@@ -103,17 +162,46 @@ class HUDManager:
         self.fps = 0.0
         self.tpu_latency = 0.0
 
-    def draw(self, frame: np.ndarray) -> None:
+    @staticmethod
+    def _pill(frame: np.ndarray, text: str, bottom: int, right: bool = False) -> int:
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        w = frame.shape[1]
+        scale = 0.5
+        width = cv2.getTextSize(text, font, scale, 1)[0][0] + 22
+        # Some OpenCV builds round the font size to whole pixels.
+        while width > w - 10 and scale > 0.02:
+            scale *= min(0.95, (w - 32) / (width - 22))
+            width = cv2.getTextSize(text, font, scale, 1)[0][0] + 22
+        width = min(w - 10, max(28, width))
+        x = w - width - 5 if right else 5
+        roi = frame[bottom - 28:bottom, x:x + width]
+        overlay = roi.copy()
+        color = (15, 20, 17)
+        cv2.rectangle(overlay, (13, 0), (width - 14, 27), color, -1)
+        for center in (13, width - 14):
+            cv2.circle(overlay, (center, 14), 13, color, -1, cv2.LINE_AA)
+        cv2.addWeighted(overlay, 0.76, roi, 0.24, 0, dst=roi)
+        cv2.putText(roi, text, (11, 19), font, scale, (235, 245, 240), 1, cv2.LINE_AA)
+        return width
+
+    def draw(self, frame: np.ndarray, last: tuple[str, float] | None = None) -> None:
         h, w = frame.shape[:2]
+        if h < 33 or w < 40:
+            return
         text = (
             f"{self.fps:.1f} FPS | TPU {self.tpu_latency:.1f} ms | "
             f"{self.backend} | Sightings {self.bird_count}"
         )
-        font = cv2.FONT_HERSHEY_SIMPLEX
-        width = cv2.getTextSize(text, font, 0.5, 1)[0][0]
-        scale = 0.5 * min(1, max(1, w - 24) / width)
-        cv2.rectangle(frame, (5, h - 33), (min(width + 19, w - 5), h - 5), (15, 20, 17), -1)
-        cv2.putText(frame, text, (12, h - 14), font, scale, (235, 245, 240), 1, cv2.LINE_AA)
+        bottom = h - 5
+        if last:
+            label = f"Last: {last[0]} {last[1]:.0%}"
+            right_width = self._pill(frame, label, bottom, right=True)
+            left_width = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)[0][0] + 22
+            if left_width + right_width + 16 > w:
+                if h < 66:
+                    return
+                bottom -= 33
+        self._pill(frame, text, bottom)
 
 
 class YouTubeStreamer:
@@ -221,7 +309,9 @@ class MJPEGServer:
         metrics: InferenceMetrics,
         host: str = "127.0.0.1",
         port: int = 8080,
+        session: SessionLog | None = None,
     ) -> None:
+        session = session or SessionLog()
         self.host = host
         self.port = port
         self._cond = threading.Condition()
@@ -295,6 +385,16 @@ class MJPEGServer:
                     self.send_header("Content-Length", str(len(html)))
                     self.end_headers()
                     self.wfile.write(html)
+                elif self.path == "/api/session.csv":
+                    payload = session.csv_bytes()
+                    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/csv; charset=utf-8")
+                    self.send_header("Content-Disposition", f'attachment; filename="coral_birdcam_session_{stamp}.csv"')
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
                 elif self.path == "/api/streams":
                     self._json(self._state())
                 elif self.path == "/health.json":
@@ -303,7 +403,7 @@ class MJPEGServer:
                     # The capture thread may be blocked reconnecting. Age out
                     # completed passes even when no new frame arrives.
                     current = {**health, **settings(), **metrics.snapshot()}
-                    if not current["species_enabled"]:
+                    if streams.pending is not None or not current["species_enabled"]:
                         current.update(last_top_species=None, last_top_species_conf=None)
                     self._json(current)
                 elif self.path.partition("?")[0] == "/stream.mjpg":
@@ -406,6 +506,7 @@ class BirdcamPipeline:
         species_threshold: float = 0.30,
         max_snapshots: int = 200,
         tile_mode: str = "auto",
+        class_mode: str = "birds",
     ) -> None:
         self.source = source
         self.detector = detector
@@ -419,7 +520,9 @@ class BirdcamPipeline:
         self.data_dir = data_dir
         self.snapshots_dir = snapshots_dir
         self.log_interval_sec = log_interval_sec
-        self.draw_all_classes = draw_all_classes
+        self.class_mode = "all" if draw_all_classes else class_mode
+        if self.class_mode not in ("birds", "wildlife", "all"):
+            raise ValueError("Invalid class mode")
         self.host = host
         self.privacy_threshold = privacy_threshold
         detector.enable_privacy_blur = enable_privacy_blur
@@ -435,6 +538,8 @@ class BirdcamPipeline:
         self.tile_mode = tile_mode
         self._frame_index = 0
         self.streams = StreamRegistry(source.raw_source, city_name) if output_mode == "mjpeg" else None
+        self.city = self.streams.state()["city"] if self.streams else city_name or ""
+        self.session = SessionLog()
         self.weather: Weather | None = None
         self._last_status = -float("inf")
         self._last_state = None
@@ -453,9 +558,9 @@ class BirdcamPipeline:
     def _init_output(self, width: int, height: int, fps: int) -> None:
         if self.output_mode == "mjpeg":
             self._mjpeg = MJPEGServer(
-                self.streams, self.settings, self.metrics, host=self.host, port=self.port
+                self.streams, self.settings, self.metrics, host=self.host, port=self.port, session=self.session
             )
-            self._set_weather(self.streams.state()["city"])
+            self._set_weather(self.city)
         elif self.output_mode == "youtube":
             if not self.youtube_stream_key:
                 raise ValueError("YOUTUBE_STREAM_KEY is required for youtube output mode.")
@@ -478,16 +583,16 @@ class BirdcamPipeline:
 
     def _switch_source(self, stream: Stream) -> np.ndarray | None:
         """Only called on the capture thread. Keep the first decoded frame."""
-        if self._mjpeg:
-            self._mjpeg.update_health(self._heartbeat("switching"))
-        # release() leaves the original VideoSource able to reconnect on its
-        # next get_frame(), including a fresh yt-dlp resolution on rollback.
-        self.source.release()
         with self._settings_lock:
             if self.worker:
                 self.worker.reset()
             self.tracker.tracks.clear()
         self._frame_index = 0
+        if self._mjpeg:
+            self._mjpeg.update_health(self._heartbeat("switching"))
+        # release() leaves the original VideoSource able to reconnect on its
+        # next get_frame(), including a fresh yt-dlp resolution on rollback.
+        self.source.release()
         candidate = None
         try:
             candidate = VideoSource(stream.url)
@@ -502,7 +607,8 @@ class BirdcamPipeline:
             return None
         self.source = candidate
         self.safe_source = stream.url
-        self._set_weather(stream.city)
+        self.city = stream.city
+        self._set_weather(self.city)
         self.streams.complete(stream)
         return frame
 
@@ -510,9 +616,12 @@ class BirdcamPipeline:
         """Validate the entire request before applying it between inference frames."""
         with self._settings_lock:
             if changes is not None:
-                allowed = {"confidence", "tile_mode", "species_enabled", "species_threshold"}
+                allowed = {"class_mode", "confidence", "tile_mode", "species_enabled", "species_threshold"}
                 if not changes or changes.keys() - allowed:
                     raise ValueError("Invalid settings")
+                class_mode = changes.get("class_mode", self.class_mode)
+                if class_mode not in ("birds", "wildlife", "all"):
+                    raise ValueError("Invalid class mode")
                 mode = changes.get("tile_mode", self.tile_mode)
                 if mode not in ("auto", "off", "2x2"):
                     raise ValueError("Invalid tile mode")
@@ -535,6 +644,11 @@ class BirdcamPipeline:
                         track.votes.clear()
                         track.last_job = -float("inf")
                 self.species_enabled = enabled
+                if class_mode != self.class_mode:
+                    self.class_mode = class_mode
+                    self.tracker.tracks = {
+                        k: t for k, t in self.tracker.tracks.items() if trackable(t.class_label, class_mode)
+                    }
                 self.tile_mode = mode
             active = self.worker if self.species_enabled else None
             return {
@@ -545,6 +659,7 @@ class BirdcamPipeline:
                 "species_backend": active.backend if active else "disabled",
                 "species_ms": active.last_ms if active else 0.0,
                 "tile_mode": self.tile_mode,
+                "class_mode": self.class_mode,
             }
 
     def _health(self, status: str) -> dict[str, Any]:
@@ -585,16 +700,20 @@ class BirdcamPipeline:
     def _log_track(self, track: Track, display: Detection):
         if track.hits < 2:
             return
+        species = None
+        if track.class_label == "bird" and display.label != "bird":
+            species = display.label, display.confidence
+        self.session.record(track, self.safe_source, self.city, species)
         if not track.sighting_logged:
             self.hud.bird_count += 1
             track.sighting_logged = True
             kind = "sighting"
-        elif display.label != "bird" and not track.species_logged:
+        elif species and not track.species_logged:
             kind = "species"
         else:
             return
-        det = Detection(track.class_id, "bird", track.det_confidence, track.bbox_xyxy).to_dict()
-        if display.label != "bird":
+        det = Detection(track.class_id, track.class_label, track.det_confidence, track.bbox_xyxy).to_dict()
+        if species:
             track.species_logged = True
             det.update(species=display.label, species_confidence=display.confidence)
         event = dict(self._health("live"), event=kind, track_id=track.track_id, detections=[det])
@@ -610,10 +729,6 @@ class BirdcamPipeline:
         for path in files[: max(0, len(files) - self.max_snapshots)]:
             path.unlink(missing_ok=True)
 
-    @staticmethod
-    def _is_bird(det: Detection) -> bool:
-        return det.label.strip().lower() == "bird"
-
     def process_frame(self, frame: np.ndarray) -> tuple[np.ndarray, DetectionResult]:
         with self._settings_lock:
             tiled = self.tile_mode == "2x2" or (
@@ -628,10 +743,18 @@ class BirdcamPipeline:
             self._frame_index += 1
             self.hud.tpu_latency = result.inference_ms
             now = time.monotonic()
-            birds = [d for d in result.detections if self._is_bird(d) and d.confidence >= confidence]
-            seen = self.tracker.update(birds, now)
+            visible = [
+                d for d in result.detections if d.confidence >= confidence and trackable(d.label, self.class_mode)
+            ]
+            seen = self.tracker.update(visible, now)
+            last_hit = None
             if self.species_enabled:
-                self.worker.update(frame, self.tracker.tracks, seen, now)
+                expired = self.worker.update(frame, self.tracker.tracks, seen, now, self.species_threshold)
+                for track in expired:
+                    display = track.display(self.species_threshold)
+                    if display.label != "bird":
+                        self.session.record(track, self.safe_source, self.city, (display.label, display.confidence))
+                last_hit = self.worker.last_hit
             displays = [
                 (track, track.display(self.species_threshold, self.species_enabled))
                 for track in self.tracker.tracks.values()
@@ -639,18 +762,20 @@ class BirdcamPipeline:
 
         annotated = frame.copy()
         for det in result.detections:
-            if det.label.strip().lower() == "person":
-                if self.enable_privacy_blur and det.confidence >= self.privacy_threshold:
-                    apply_privacy_blur(annotated, det.bbox_xyxy)
-            elif self.draw_all_classes and not self._is_bird(det):
-                _draw_detection_box(annotated, det)
+            if (
+                self.enable_privacy_blur
+                and det.label.strip().lower() == "person"
+                and det.confidence >= self.privacy_threshold
+            ):
+                apply_privacy_blur(annotated, det.bbox_xyxy)
         for track, display in displays:
             self._log_track(track, display)
             _draw_detection_box(annotated, display)
 
         for track in seen:
             if (
-                self.max_snapshots
+                track.class_label == "bird"
+                and self.max_snapshots
                 and track.det_confidence < self.snapshot_threshold
                 and now - track.last_snapshot >= 5
             ):
@@ -659,7 +784,7 @@ class BirdcamPipeline:
                 track.last_snapshot = now
                 self._prune_snapshots()
         if self.enable_hud:
-            self.hud.draw(annotated)
+            self.hud.draw(annotated, last_hit)
         return annotated, result
 
     def run(self, max_frames: int | None = None) -> int:
