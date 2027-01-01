@@ -14,10 +14,52 @@ import cv2
 import numpy as np
 import requests
 
-from .detector import BirdDetector, DetectionResult
+from .detector import BirdDetector, Detection, DetectionResult
 from .sources import VideoSource
 
 logger = logging.getLogger(__name__)
+
+
+def _compute_iou(
+    box_a: tuple[int, int, int, int],
+    box_b: tuple[int, int, int, int],
+) -> float:
+    ax1, ay1, ax2, ay2 = box_a
+    bx1, by1, bx2, by2 = box_b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0:
+        return 0.0
+    area_a = max(0, ax2 - ax1) * max(0, ay2 - ay1)
+    area_b = max(0, bx2 - bx1) * max(0, by2 - by1)
+    union = area_a + area_b - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _draw_detection_box(frame: np.ndarray, det: Detection) -> None:
+    x1, y1, x2, y2 = det.bbox_xyxy
+    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 3)
+    label_text = f"{det.label} {det.confidence:.0%}"
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = 0.6
+    thickness = 2
+    (tw, th), baseline = cv2.getTextSize(label_text, font, font_scale, thickness)
+    pill_h = th + baseline + 8
+    pill_y2 = max(pill_h, y1 - 2)
+    pill_y1 = max(0, pill_y2 - pill_h)
+    pill_x2 = min(frame.shape[1], x1 + tw + 10)
+    cv2.rectangle(frame, (x1, pill_y1), (pill_x2, pill_y2), (0, 0, 0), -1)
+    cv2.putText(
+        frame,
+        label_text,
+        (x1 + 5, pill_y2 - baseline - 4),
+        font,
+        font_scale,
+        (0, 255, 0),
+        thickness,
+    )
 
 
 def apply_privacy_blur(frame: np.ndarray, box: tuple[int, int, int, int] | list[int]) -> np.ndarray:
@@ -295,6 +337,9 @@ class BirdcamPipeline:
         data_dir: str = "data",
         snapshots_dir: str = "snapshots",
         log_interval_sec: float = 5.0,
+        box_hold_sec: float = 0.65,
+        draw_all_classes: bool = False,
+        sighting_cooldown_sec: float = 5.0,
     ) -> None:
         self.source = source
         self.detector = detector
@@ -310,10 +355,15 @@ class BirdcamPipeline:
         self.data_dir = data_dir
         self.snapshots_dir = snapshots_dir
         self.log_interval_sec = log_interval_sec
+        self.box_hold_sec = box_hold_sec
+        self.draw_all_classes = draw_all_classes
+        self.sighting_cooldown_sec = sighting_cooldown_sec
 
         self.hud = HUDManager(city_name, weather_api_key, enable_privacy_blur)
         self._last_log_time = 0.0
         self._last_logged_labels: tuple[str, ...] | None = None
+        self._held_boxes: list[tuple[float, Detection]] = []
+        self._last_bird_sighting_time = -1e9
 
         os.makedirs(self.data_dir, exist_ok=True)
         os.makedirs(self.snapshots_dir, exist_ok=True)
@@ -362,38 +412,54 @@ class BirdcamPipeline:
         self._last_log_time = now
         self._last_logged_labels = labels_key
 
+    def _is_bird(self, det: Detection) -> bool:
+        return det.label.lower() == "bird" or det.class_id == self.bird_class_id
+
+    def _upsert_held_box(self, det: Detection, expires_at: float) -> None:
+        for idx, (_, existing) in enumerate(self._held_boxes):
+            if existing.class_id == det.class_id and _compute_iou(existing.bbox_xyxy, det.bbox_xyxy) > 0.3:
+                self._held_boxes[idx] = (expires_at, det)
+                return
+        self._held_boxes.append((expires_at, det))
+
     def process_frame(self, frame: np.ndarray) -> tuple[np.ndarray, DetectionResult]:
         annotated = frame.copy()
         result = self.detector.detect(annotated)
         self.hud.tpu_latency = result.inference_ms
 
+        now = time.monotonic()
+        self._held_boxes = [(exp, d) for exp, d in self._held_boxes if exp > now]
+        had_active_bird = any(self._is_bird(d) for _, d in self._held_boxes)
+
         bird_detected = False
+        snapshot_candidates: list[Detection] = []
         for det in result.detections:
             if self.enable_privacy_blur and det.class_id == self.person_class_id and det.confidence > 0.4:
                 annotated = apply_privacy_blur(annotated, det.bbox_xyxy)
                 continue
 
-            if det.class_id == self.bird_class_id or det.label.lower() == "bird":
+            is_bird = self._is_bird(det)
+            if is_bird:
                 bird_detected = True
-                x1, y1, x2, y2 = det.bbox_xyxy
-                cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 255, 0), 2)
-                cv2.putText(
-                    annotated,
-                    f"{det.label}: {det.confidence:.1%}",
-                    (x1, max(15, y1 - 8)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5,
-                    (0, 255, 0),
-                    2,
-                )
-
                 if det.confidence < self.snapshot_threshold:
-                    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-                    snap_path = os.path.join(self.snapshots_dir, f"bird_lowconf_{ts}.jpg")
-                    cv2.imwrite(snap_path, annotated)
+                    snapshot_candidates.append(det)
 
-        if bird_detected:
+            if is_bird or (self.draw_all_classes and det.class_id != self.person_class_id):
+                self._upsert_held_box(det, now + self.box_hold_sec)
+
+        for _, held_det in self._held_boxes:
+            _draw_detection_box(annotated, held_det)
+
+        for _ in snapshot_candidates:
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            snap_path = os.path.join(self.snapshots_dir, f"bird_lowconf_{ts}.jpg")
+            cv2.imwrite(snap_path, annotated)
+
+        if bird_detected and (
+            not had_active_bird or (now - self._last_bird_sighting_time) >= self.sighting_cooldown_sec
+        ):
             self.hud.bird_count += 1
+            self._last_bird_sighting_time = now
 
         if self.enable_hud:
             self.hud.draw(annotated)

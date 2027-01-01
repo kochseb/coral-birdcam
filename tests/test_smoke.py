@@ -10,7 +10,14 @@ import cv2
 import numpy as np
 
 import mcp_server
-from birdcam.detector import BirdDetector, Detection, DetectionResult, parse_ssd_outputs, parse_yolo_output
+from birdcam.detector import (
+    BirdDetector,
+    Detection,
+    DetectionResult,
+    load_labels,
+    parse_ssd_outputs,
+    parse_yolo_output,
+)
 from birdcam.pipeline import BirdcamPipeline, apply_privacy_blur
 from birdcam.sources import VideoSource
 
@@ -147,3 +154,50 @@ def test_mcp_server_tools(tmp_path, monkeypatch) -> None:
     recent = mcp_server.get_recent_detections(minutes=60, label_filter="bird")
     assert recent["event_count"] == 1
     assert recent["label_counts"]["bird"] == 1
+
+
+def test_coral_coco_labels_parsing(tmp_path) -> None:
+    labels_file = tmp_path / "coco_labels.txt"
+    labels_file.write_text("0  person\n15  bird\n36  sports ball\n", encoding="utf-8")
+
+    parsed = load_labels(str(labels_file), layout="ssd")
+    assert parsed[0] == "person"
+    assert parsed[15] == "bird"
+    assert parsed[36] == "sports ball"
+
+    assert load_labels(None, layout="ssd")[15] == "bird"
+    assert load_labels(None, layout="yolo")[14] == "bird"
+
+
+def test_box_hold_buffer_renders_subsequent_empty_frame(tmp_path) -> None:
+    class SequenceDetector(BirdDetector):
+        def __init__(self) -> None:
+            super().__init__(mock=True)
+            self.calls = 0
+
+        def detect(self, frame: np.ndarray) -> DetectionResult:
+            self.calls += 1
+            if self.calls == 1:
+                dets = [Detection(15, "bird", 0.42, (100, 100, 220, 200))]
+            else:
+                dets = []
+            return DetectionResult(detections=dets, inference_ms=2.0, backend="cpu_tflite")
+
+    pipeline = BirdcamPipeline(
+        source=VideoSource("synthetic"),
+        detector=SequenceDetector(),
+        output_mode="headless",
+        enable_hud=False,
+        data_dir=str(tmp_path / "data"),
+        snapshots_dir=str(tmp_path / "snaps"),
+        box_hold_sec=0.65,
+    )
+
+    blank = np.zeros((300, 300, 3), dtype=np.uint8)
+    frame1, _ = pipeline.process_frame(blank)
+    frame2, _ = pipeline.process_frame(blank)
+
+    # Green (0, 255, 0) border at (100, 100) must persist on frame2 despite empty detections
+    assert tuple(int(c) for c in frame1[100, 150]) == (0, 255, 0)
+    assert tuple(int(c) for c in frame2[100, 150]) == (0, 255, 0)
+    assert pipeline.hud.bird_count == 1

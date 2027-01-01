@@ -11,11 +11,18 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_COCO_LABELS: dict[int, str] = {
+DEFAULT_COCO_80_LABELS: dict[int, str] = {
     0: "person",
     14: "bird",
     15: "cat",
     16: "dog",
+}
+
+DEFAULT_COCO_90_LABELS: dict[int, str] = {
+    0: "person",
+    15: "bird",
+    16: "cat",
+    17: "dog",
 }
 
 
@@ -39,10 +46,10 @@ class DetectionResult:
     backend: str
 
 
-def load_labels(labels_path: str | None) -> dict[int, str]:
-    labels = dict(DEFAULT_COCO_LABELS)
+def load_labels(labels_path: str | None, layout: str = "yolo") -> dict[int, str]:
+    fallback = dict(DEFAULT_COCO_90_LABELS if layout == "ssd" else DEFAULT_COCO_80_LABELS)
     if not labels_path or not os.path.isfile(labels_path):
-        return labels
+        return fallback
 
     parsed: dict[int, str] = {}
     with open(labels_path, "r", encoding="utf-8") as fh:
@@ -55,7 +62,7 @@ def load_labels(labels_path: str | None) -> dict[int, str]:
                 parsed[int(parts[0])] = parts[1].strip()
             else:
                 parsed[idx] = line
-    return parsed or labels
+    return parsed or fallback
 
 
 def _resolve_interpreter_api() -> tuple[Any, Callable[[str], Any] | None]:
@@ -244,7 +251,7 @@ class BirdDetector:
     def __init__(
         self,
         model_path: str | None = None,
-        confidence_threshold: float = 0.5,
+        confidence_threshold: float = 0.30,
         device: str = "auto",
         labels_path: str | None = None,
         mock: bool = False,
@@ -253,9 +260,10 @@ class BirdDetector:
         self.model_path = model_path or ""
         self.confidence_threshold = confidence_threshold
         self.device = device.lower()
+        self.labels_path = labels_path
         self.nms_threshold = nms_threshold
         self.mock = mock
-        self.labels = load_labels(labels_path)
+        self.labels = load_labels(labels_path, layout="yolo")
 
         self.interpreter: Any = None
         self.input_details: list[dict[str, Any]] = []
@@ -295,6 +303,7 @@ class BirdDetector:
         self.input_details = self.interpreter.get_input_details()
         self.output_details = self.interpreter.get_output_details()
         self.layout = "ssd" if len(self.output_details) >= 4 else "yolo"
+        self.labels = load_labels(self.labels_path, layout=self.layout)
         logger.info("Loaded model %s on backend=%s layout=%s", self.model_path, self.backend, self.layout)
 
     def _preprocess(self, frame: np.ndarray) -> tuple[np.ndarray, int, int]:

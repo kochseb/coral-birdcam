@@ -53,7 +53,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", choices=["auto", "edgetpu", "cpu"], default=os.getenv("DEVICE", "auto"))
     parser.add_argument("--mock-detector", action="store_true", help="Use synthetic detector for offline testing")
     parser.add_argument("--max-frames", type=int, default=None, help="Stop after N processed frames")
-    parser.add_argument("--confidence", type=float, default=float(os.getenv("CONFIDENCE_THRESHOLD", "0.5")))
+    parser.add_argument("--confidence", type=float, default=float(os.getenv("CONFIDENCE_THRESHOLD", "0.30")))
+    parser.add_argument(
+        "--draw-all",
+        action="store_true",
+        default=os.getenv("DRAW_ALL_CLASSES", "false").lower() == "true",
+        help="Draw bounding boxes for all non-person classes",
+    )
     return parser
 
 
@@ -90,6 +96,7 @@ def main() -> None:
         weather_api_key=os.getenv("WEATHER_API_KEY"),
         city_name=os.getenv("CITY_NAME", "Halle (Saale)"),
         log_interval_sec=float(os.getenv("LOG_INTERVAL_SEC", "5.0")),
+        draw_all_classes=args.draw_all,
     )
     processed = pipeline.run(max_frames=args.max_frames)
     logger.info("Processed %d frames (backend=%s, output=%s).", processed, detector.backend, args.output)

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
+import subprocess
 import time
 from urllib.parse import urlparse
 
@@ -24,9 +26,37 @@ def is_web_stream_url(source: str) -> bool:
     return parsed.path.lower().endswith(".m3u8")
 
 
+def _find_yt_dlp_binary() -> str | None:
+    candidates = [
+        os.path.join(".venv", "Scripts", "yt-dlp.exe"),
+        os.path.join(".venv", "bin", "yt-dlp"),
+    ]
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    return shutil.which("yt-dlp")
+
+
 def resolve_stream_url(source: str) -> str:
     if not is_web_stream_url(source):
         return source
+
+    yt_dlp_bin = _find_yt_dlp_binary()
+    if yt_dlp_bin:
+        try:
+            proc = subprocess.run(
+                [yt_dlp_bin, "-f", "best[height<=720]/best", "-g", source],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            for line in proc.stdout.splitlines():
+                url = line.strip()
+                if url:
+                    return url
+        except Exception as exc:
+            logger.warning("yt-dlp binary (%s) failed, falling back to Python module: %s", yt_dlp_bin, exc)
+
     try:
         import yt_dlp  # type: ignore
     except ImportError as exc:
