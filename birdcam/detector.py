@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from typing import Any, Callable
+from typing import Any
 
 import cv2
 import numpy as np
@@ -20,6 +22,7 @@ DEFAULT_COCO_80_LABELS: dict[int, str] = {
 
 DEFAULT_COCO_90_LABELS: dict[int, str] = {
     0: "person",
+    14: "bench",
     15: "bird",
     16: "cat",
     17: "dog",
@@ -99,7 +102,7 @@ def _dequantize_tensor(tensor: np.ndarray, detail: dict[str, Any] | None) -> np.
         return arr.astype(np.float32, copy=False)
 
     quant = detail.get("quantization")
-    if not quant:
+    if detail.get("quantization_parameters") or not quant:
         q_params = detail.get("quantization_parameters") or {}
         scales = q_params.get("scales")
         zero_points = q_params.get("zero_points")
@@ -108,7 +111,8 @@ def _dequantize_tensor(tensor: np.ndarray, detail: dict[str, Any] | None) -> np.
             zp = int(zero_points[0]) if zero_points is not None and len(zero_points) > 0 else 0
             if scale != 0.0:
                 return (arr.astype(np.float32) - zp) * scale
-        return arr.astype(np.float32)
+        if not quant:
+            return arr.astype(np.float32)
 
     scale, zero_point = float(quant[0]), int(quant[1])
     if scale == 0.0:
@@ -119,10 +123,10 @@ def _dequantize_tensor(tensor: np.ndarray, detail: dict[str, Any] | None) -> np.
 def _clamp_box(
     x1: float, y1: float, x2: float, y2: float, frame_w: int, frame_h: int
 ) -> tuple[int, int, int, int]:
-    cx1 = max(0, min(frame_w, int(round(x1))))
-    cy1 = max(0, min(frame_h, int(round(y1))))
-    cx2 = max(0, min(frame_w, int(round(x2))))
-    cy2 = max(0, min(frame_h, int(round(y2))))
+    cx1 = max(0, min(frame_w, round(x1)))
+    cy1 = max(0, min(frame_h, round(y1)))
+    cx2 = max(0, min(frame_w, round(x2)))
+    cy2 = max(0, min(frame_h, round(y2)))
     return (cx1, cy1, cx2, cy2)
 
 
@@ -158,7 +162,7 @@ def parse_ssd_outputs(
         bbox = _clamp_box(xmin * frame_w, ymin * frame_h, xmax * frame_w, ymax * frame_h, frame_w, frame_h)
         if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
             continue
-        class_id = int(round(float(classes[i])))
+        class_id = round(float(classes[i]))
         detections.append(
             Detection(
                 class_id=class_id,
@@ -224,7 +228,14 @@ def parse_yolo_output(
     if not boxes_xywh:
         return []
 
-    indices = cv2.dnn.NMSBoxes(boxes_xywh, confidences, confidence_threshold, nms_threshold)
+    # Overlapping birds must never suppress a person before pixelation.
+    indices = []
+    for cls in set(class_ids):
+        group = [i for i, c in enumerate(class_ids) if c == cls]
+        kept = cv2.dnn.NMSBoxes(
+            [boxes_xywh[i] for i in group], [confidences[i] for i in group], 0.0, nms_threshold
+        )
+        indices.extend(group[i] for i in np.ravel(kept))
     if len(indices) == 0:
         return []
 
@@ -256,27 +267,37 @@ class BirdDetector:
         labels_path: str | None = None,
         mock: bool = False,
         nms_threshold: float = 0.45,
+        enable_privacy_blur: bool = False,
+        privacy_threshold: float = 0.55,
     ) -> None:
-        self.model_path = model_path or ""
+        self.model_path = str(model_path or "")
         self.confidence_threshold = confidence_threshold
         self.device = device.lower()
         self.labels_path = labels_path
         self.nms_threshold = nms_threshold
         self.mock = mock
+        self.enable_privacy_blur = enable_privacy_blur
+        self.privacy_threshold = privacy_threshold
+        self.delegate = None
+        self.tpu_lock = threading.Lock()
+        self.ready = False
         self.labels = load_labels(labels_path, layout="yolo")
 
         self.interpreter: Any = None
         self.input_details: list[dict[str, Any]] = []
         self.output_details: list[dict[str, Any]] = []
-        self.backend = "cpu_tflite"
+        self.backend = "mock" if mock else "cpu_tflite"
         self.layout = "mock" if mock else "unknown"
 
         if not self.mock:
             self._load_model()
+            self.ready = True
 
     def _load_model(self) -> None:
         if not self.model_path or not os.path.isfile(self.model_path):
-            raise FileNotFoundError(f"TFLite model not found: {self.model_path}")
+            raise FileNotFoundError(
+                "Missing TFLite model. Run python scripts/download_models.py or use --mock-detector."
+            )
 
         InterpreterCls, load_delegate = _resolve_interpreter_api()
 
@@ -290,16 +311,24 @@ class BirdDetector:
                     model_path=self.model_path,
                     experimental_delegates=[delegate],
                 )
+                self.interpreter.allocate_tensors()
+                self.delegate = delegate
                 self.backend = backend_name
-            except Exception as exc:
-                logger.warning("EdgeTPU delegate (%s) unavailable, falling back to CPU: %s", delegate_name, exc)
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
+                logger.warning("EdgeTPU unavailable, falling back to CPU")
                 self.interpreter = None
 
         if self.interpreter is None:
+            if self.model_path.endswith("_edgetpu.tflite"):
+                self.model_path = self.model_path.removesuffix("_edgetpu.tflite") + ".tflite"
+                if not os.path.isfile(self.model_path):
+                    raise FileNotFoundError(
+                        "CPU model missing. Run python scripts/download_models.py or use --mock-detector."
+                    )
             self.interpreter = InterpreterCls(model_path=self.model_path)
+            self.interpreter.allocate_tensors()
             self.backend = "cpu_tflite"
 
-        self.interpreter.allocate_tensors()
         self.input_details = self.interpreter.get_input_details()
         self.output_details = self.interpreter.get_output_details()
         self.layout = "ssd" if len(self.output_details) >= 4 else "yolo"
@@ -331,13 +360,17 @@ class BirdDetector:
         h, w = frame.shape[:2]
         bbox = (max(0, w // 4), max(0, h // 4), max(1, (3 * w) // 4), max(1, (3 * h) // 4))
         det = Detection(
-            class_id=14,
-            label=self.labels.get(14, "bird"),
+            class_id=next((k for k, v in self.labels.items() if v.strip().lower() == "bird"), 15),
+            label="bird",
             confidence=0.88,
             bbox_xyxy=bbox,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        return DetectionResult(detections=[det], inference_ms=round(elapsed_ms, 3), backend="cpu_tflite")
+        return DetectionResult(
+            detections=[det] if det.confidence >= self.confidence_threshold else [],
+            inference_ms=round(elapsed_ms, 3),
+            backend="mock",
+        )
 
     def detect(self, frame: np.ndarray) -> DetectionResult:
         if self.mock:
@@ -347,17 +380,20 @@ class BirdDetector:
         input_data, input_w, input_h = self._preprocess(frame)
 
         t0 = time.perf_counter()
-        self.interpreter.set_tensor(self.input_details[0]["index"], input_data)
-        self.interpreter.invoke()
+        with self.tpu_lock:
+            self.interpreter.set_tensor(self.input_details[0]["index"], input_data)
+            self.interpreter.invoke()
+            tensors = [self.interpreter.get_tensor(d["index"]) for d in self.output_details]
         inference_ms = (time.perf_counter() - t0) * 1000.0
-
-        tensors = [self.interpreter.get_tensor(d["index"]) for d in self.output_details]
+        threshold = self.confidence_threshold
+        if self.enable_privacy_blur:
+            threshold = min(threshold, self.privacy_threshold)
         if len(tensors) >= 4:
             detections = parse_ssd_outputs(
                 tensors=tensors,
                 frame_w=frame_w,
                 frame_h=frame_h,
-                confidence_threshold=self.confidence_threshold,
+                confidence_threshold=threshold,
                 labels=self.labels,
                 output_details=self.output_details,
             )
@@ -368,14 +404,23 @@ class BirdDetector:
                 frame_h=frame_h,
                 input_w=input_w,
                 input_h=input_h,
-                confidence_threshold=self.confidence_threshold,
+                confidence_threshold=threshold,
                 labels=self.labels,
                 output_detail=self.output_details[0],
                 nms_threshold=self.nms_threshold,
             )
 
         return DetectionResult(
-            detections=detections,
+            detections=[
+                d
+                for d in detections
+                if d.confidence >= self.confidence_threshold
+                or (
+                    self.enable_privacy_blur
+                    and d.label.strip().lower() == "person"
+                    and d.confidence >= self.privacy_threshold
+                )
+            ],
             inference_ms=round(inference_ms, 3),
             backend=self.backend,
         )

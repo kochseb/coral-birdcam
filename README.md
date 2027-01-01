@@ -1,46 +1,56 @@
-# coral-birdcam — Cross-Platform Edge-TPU Vision Sensor & MCP Server
+# coral-birdcam
 
-Automatische Vogel- und Objekterkennung für **Windows 11** (Coral M.2 PCIe / USB via `edgetpu.dll`) und **Ubuntu / Linux** (`libedgetpu.so.1`) mit sauberem CPU-Fallback, input-agnostischer Stream-Anbindung (RTSP, YouTube/Twitch/HLS via `yt-dlp`, Dateien, Webcam) und integriertem **FastMCP-Server**.
+Zweistufige Vogelerkennung für Windows und Linux mit Coral EdgeTPU oder CPU. SSD oder YOLO erkennt Vögel, ein optionales iNaturalist-Modell bestimmt die Art. Die Klassifikation läuft in einem Worker-Thread mit höchstens zwei wartenden Bildausschnitten.
 
-## Architektur
+## Installation
 
-- `birdcam/detector.py`: Lädt automatisch `ai_edge_litert` → `tflite_runtime` → `tensorflow.lite`, erkennt `edgetpu.dll` (Windows) bzw. `libedgetpu.so.1` (Linux) mit CPU-Fallback (`--device cpu`) und unterstützt sowohl **4-Tensor-SSD** (Coral MobileNet SSD COCO) als auch **1-Tensor-YOLO** (`[1, C+4, N]` / `[1, N, C+4]` + `NMSBoxes`).
-- `birdcam/sources.py`: Einheitlicher Reader für YouTube/HLS (`yt-dlp`), `rtsp://` (mit Reconnect-Backoff), lokale Videos/Bilder, Webcams (`0`) oder `synthetic`.
-- `birdcam/pipeline.py` & `main.py`: Privacy-Blur (`person`), Live-HUD, Low-Confidence-Snapshots (`snapshots/` für `hermes_refiner.py`) und 4 Output-Modi (`headless`, `mjpeg`, `window`, `youtube`).
-- `mcp_server.py`: FastMCP-Server (`stdio` und `sse`) mit `get_tpu_health`, `detect_image`, `watch_stream` und `get_recent_detections`.
+Unter Windows 11 die Coral-Treiber und die Edge TPU Runtime installieren, sodass `edgetpu.dll` im Suchpfad liegt. PowerShell im Projektverzeichnis öffnen. Das Beispiel trennt den Kameraprozess in `.venv-tpu` vom MCP-Server in `.venv`.
 
-## Setup
+```powershell
+py -3.12 -m venv .venv-tpu
+.\.venv-tpu\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv-tpu\Scripts\python.exe scripts\download_models.py
+.\.venv-tpu\Scripts\python.exe main.py --source 0 --output mjpeg --city "Halle (Saale)" --species-device auto
 
-### 1. Abhängigkeiten & Modelle (Turn-Key)
+# In einem zweiten PowerShell-Fenster
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+$env:DEVICE = "cpu"
+.\.venv\Scripts\python.exe mcp_server.py
+```
+
+Unter Ubuntu mit Coral wird `libedgetpu.so.1` aus `libedgetpu1-std` benötigt. Für CPU-Betrieb genügt der Download mit `--cpu-only`.
 
 ```bash
-python -m venv .venv
-# Linux: source .venv/bin/activate | Windows PowerShell: .venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-
-# Offizielle Coral SSD MobileNet v2 Modelle (EdgeTPU + CPU) + Labels laden
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 python scripts/download_models.py
+python main.py --source clip.mp4 --device cpu --species-device cpu
 ```
 
-### 2. Edge-TPU Treiber
+## Betrieb
 
-- **Windows 11 (Coral M.2 PCIe / USB):** Coral PCIe/USB-Treiber + Edge TPU Runtime installieren, sodass `edgetpu.dll` im Systempfad liegt.
-- **Ubuntu / Debian:** `sudo apt-get install libedgetpu1-std` (für `libedgetpu.so.1`).
+- `--source` akzeptiert Webcam-Index, Bild, Video, RTSP(S), YouTube, Twitch, HLS oder `synthetic`. Lokale Dateien enden am Dateiende. Ohne Quelle startet die synthetische Kamera.
+- `--output mjpeg` liefert die Live-Ansicht unter <http://127.0.0.1:8080/> und den Status unter `/health.json`. Nur diese Ansicht fragt Open-Meteo mit `--city` oder `CITY_NAME` ab. Für LAN/Tailscale explizit `--host 0.0.0.0` setzen. Beide Server haben keine eingebaute Anmeldung. Zugriff per Firewall begrenzen.
+- `--output headless` aktualisiert `data/latest_annotated.jpg`. Für `window` ist OpenCV mit GUI nötig, für `youtube` FFmpeg und `YOUTUBE_STREAM_KEY`. Einstellungen aus `.env.example` bei Bedarf nach `.env` kopieren. Mit `ENABLE_PRIVACY_BLUR=true` werden erkannte Personen ab `--privacy-threshold 0.55` unabhängig von `--confidence` verpixelt.
+- `--species-device auto` nutzt bevorzugt die gemeinsame TPU und wechselt bei Bedarf zur CPU. Alternativ `cpu` oder `edgetpu` wählen. `--species-model` und `--species-labels` überschreiben die Standarddateien. Ab `--species-threshold 0.70` erscheint die Art im Bild. Ohne Artmodell oder mit `--no-species` bleibt die Vogelerkennung aktiv.
+- `data/runtime_status.json` enthält den letzten Betriebsstatus. `data/detections.jsonl` protokolliert Sichtungen ab zwei Frames und spätere Artbestimmungen einmalig (10 MiB plus eine Sicherung). Für unsichere Erkennungen bleiben die letzten 200 JPEGs in `snapshots/` erhalten.
 
-## Schnellstart (YouTube-Livestream, RTSP & Headless)
+## MCP und Offline-Test
+
+`python mcp_server.py` verwendet standardmäßig stdio. Kamera und MCP im selben Projektverzeichnis starten oder `DATA_DIR` identisch setzen. Für SSE im vertrauenswürdigen Netz gilt `python mcp_server.py --transport sse --host 0.0.0.0 --port 8765`.
+
+`get_tpu_health` liest den Betriebsstatus, `get_recent_detections` die Ereignisse. `detect_image` akzeptiert lokale Bilder bis 15 MiB unter `MCP_ALLOWED_ROOT` (Standard ist das Arbeitsverzeichnis). Für HTTP(S) direkte öffentliche Medien-URLs verwenden. Private HTTP-Ziele sind nur mit `MCP_ALLOW_PRIVATE_URLS=true` erlaubt. Diese Freigabe für `watch_stream` ermöglicht auch verschachtelte Streams wie HLS und sollte nur für vertrauenswürdige Quellen verwendet werden.
+
+Ohne Erkennungsmodell ist der Testbetrieb explizit mit `--mock-detector` oder `MOCK_DETECTOR=true` möglich. Der Status meldet dann `backend=mock` und `ready=false`.
 
 ```bash
-# Live-YouTube-Stream analysieren & im Browser unter http://localhost:8080 ansehen
-python main.py --source "https://www.youtube.com/watch?v=LIVE_STREAM_ID" --output mjpeg --port 8080
-
-# Headless-Sensor (schreibt data/detections.jsonl + data/latest_annotated.jpg)
-python main.py --output headless --max-frames 50
-
-# RTSP-Kamera nach YouTube RTMP (mit Audio-Muxing über .env: ENABLE_AUDIO=true)
-python main.py --source "rtsp://user:pass@192.168.1.108:554/cam/realmonitor?channel=1&subtype=0" --output youtube
+pytest -q
+python main.py --source synthetic --mock-detector --output headless --max-frames 5
 ```
 
-## MCP-Registrierung (1-Zeiler)
+## MCP-Registrierung
 
 - **Claude Code (`stdio`):**
   ```bash
@@ -49,8 +59,4 @@ python main.py --source "rtsp://user:pass@192.168.1.108:554/cam/realmonitor?chan
 - **Gemini CLI / Antigravity (`~/.gemini/settings.json` oder `mcp_config.json`):**
   ```json
   {"mcpServers": {"coral-birdcam": {"command": "python", "args": ["/pfad/zu/coral-birdcam/mcp_server.py"]}}}
-  ```
-- **Remote LAN Agenten (`SSE` auf Port `8765`):**
-  ```bash
-  python mcp_server.py --transport sse --host 0.0.0.0 --port 8765
   ```

@@ -14,10 +14,13 @@ BASE_URL = "https://raw.githubusercontent.com/google-coral/test_data/master/"
 CPU_FILES = (
     "ssd_mobilenet_v2_coco_quant_postprocess.tflite",
     "coco_labels.txt",
+    "mobilenet_v2_1.0_224_inat_bird_quant.tflite",
+    "inat_bird_labels.txt",
 )
 
 EDGETPU_FILES = (
     "ssd_mobilenet_v2_coco_quant_postprocess_edgetpu.tflite",
+    "mobilenet_v2_1.0_224_inat_bird_quant_edgetpu.tflite",
 )
 
 
@@ -46,7 +49,7 @@ def download_file(url: str, dest: str, timeout: int = 30) -> bool:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Download pre-compiled Coral SSD MobileNet v2 models")
+    parser = argparse.ArgumentParser(description="Download Coral SSD and iNaturalist bird models and labels")
     parser.add_argument("--models-dir", default="models", help="Target directory for downloaded models")
     parser.add_argument("--cpu-only", action="store_true", help="Download only CPU TFLite model and labels")
     args = parser.parse_args()

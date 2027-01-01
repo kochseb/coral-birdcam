@@ -3,13 +3,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import cv2
 import numpy as np
-import requests
 from dotenv import load_dotenv
 
 try:
@@ -18,8 +18,10 @@ except (ImportError, ModuleNotFoundError):
     from mcp.server.mcpserver import MCPServer as FastMCP
 
 from birdcam.detector import BirdDetector
+from birdcam.mcp_inputs import load_image as _load_image_from_source
+from birdcam.mcp_inputs import open_stream
 from birdcam.pipeline import apply_privacy_blur
-from birdcam.sources import VideoSource
+from birdcam.sources import redact_source_url
 
 load_dotenv()
 
@@ -28,11 +30,12 @@ mcp = FastMCP("coral-birdcam")
 DATA_DIR = os.getenv("DATA_DIR", "data")
 DETECTIONS_JSONL = os.path.join(DATA_DIR, "detections.jsonl")
 _DETECTOR: BirdDetector | None = None
+_DETECTOR_LOCK = threading.Lock()
 
 
 def _resolve_model_path() -> str | None:
     env_model = os.getenv("MODEL_PATH")
-    if env_model and os.path.isfile(env_model):
+    if env_model:
         return env_model
     for candidate in (
         "models/ssd_mobilenet_v2_coco_quant_postprocess_edgetpu.tflite",
@@ -44,6 +47,11 @@ def _resolve_model_path() -> str | None:
 
 
 def _get_detector() -> BirdDetector:
+    with _DETECTOR_LOCK:
+        return _initialize_detector()
+
+
+def _initialize_detector() -> BirdDetector:
     global _DETECTOR
     if _DETECTOR is None:
         model_path = _resolve_model_path()
@@ -55,32 +63,18 @@ def _get_detector() -> BirdDetector:
             confidence_threshold=conf,
             device=device,
             labels_path=labels_path,
-            mock=model_path is None,
+            mock=os.getenv("MOCK_DETECTOR", "false").lower() == "true",
+            enable_privacy_blur=True,
+            privacy_threshold=float(os.getenv("PRIVACY_THRESHOLD", ".55")),
         )
     return _DETECTOR
 
 
-def _load_image_from_source(image_source: str) -> np.ndarray:
-    if image_source.startswith(("http://", "https://")):
-        resp = requests.get(image_source, timeout=15)
-        resp.raise_for_status()
-        arr = np.frombuffer(resp.content, dtype=np.uint8)
-        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if img is None:
-            raise ValueError(f"Failed to decode image from URL: {image_source}")
-        return img
-
-    img = cv2.imread(image_source)
-    if img is None:
-        raise FileNotFoundError(f"Could not read image file: {image_source}")
-    return img
-
-
 def _annotate_frame(frame: np.ndarray, detections: list[Any], apply_blur: bool) -> np.ndarray:
     out = frame.copy()
-    person_class_id = int(os.getenv("PERSON_CLASS_ID", "0"))
+    privacy_threshold = float(os.getenv("PRIVACY_THRESHOLD", ".55"))
     for det in detections:
-        if apply_blur and det.class_id == person_class_id and det.confidence > 0.4:
+        if apply_blur and det.label.strip().lower() == "person" and det.confidence >= privacy_threshold:
             out = apply_privacy_blur(out, det.bbox_xyxy)
             continue
         x1, y1, x2, y2 = det.bbox_xyxy
@@ -127,28 +121,29 @@ def _read_recent_events(minutes: int) -> list[dict[str, Any]]:
 
 @mcp.tool()
 def get_tpu_health() -> dict[str, Any]:
-    """Return active EdgeTPU/CPU backend, model path, last frame timestamp, and recent average inference latency."""
-    detector = _get_detector()
-    events = _read_recent_events(minutes=60)
-    latencies = [float(e["inference_ms"]) for e in events if "inference_ms" in e]
-    last_ts = events[-1].get("timestamp") if events else None
-    avg_latency = round(sum(latencies) / len(latencies), 3) if latencies else None
-
-    return {
-        "backend": detector.backend,
-        "model_path": detector.model_path or "mock_detector",
-        "layout": detector.layout,
-        "last_frame_timestamp": last_ts,
-        "recent_avg_latency_ms": avg_latency,
-        "recent_event_count": len(events),
-    }
+    """Read the video process heartbeat, even when there have been no sightings."""
+    try:
+        with open(os.path.join(DATA_DIR, "runtime_status.json"), encoding="utf-8") as fh:
+            health = json.load(fh)
+        timestamp = datetime.fromisoformat(health["timestamp"].replace("Z", "+00:00"))
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        if (datetime.now(timezone.utc) - timestamp).total_seconds() > 30:
+            health.update(status="stale", ready=False)
+        health["source"] = redact_source_url(health.get("source", ""))
+        if health.get("backend") == "mock":
+            health["ready"] = False
+        return health
+    except (OSError, ValueError, KeyError, TypeError):
+        mock = os.getenv("MOCK_DETECTOR", "false").lower() == "true"
+        return {"backend": "mock" if mock else "unknown", "ready": False, "status": "unavailable"}
 
 
 @mcp.tool()
 def detect_image(image_source: str, apply_privacy_blur: bool = True) -> dict[str, Any]:
     """Run single-frame object detection on a local image path or HTTP(S) image URL and save annotated output."""
-    detector = _get_detector()
     frame = _load_image_from_source(image_source)
+    detector = _get_detector()
     result = detector.detect(frame)
     annotated = _annotate_frame(frame, result.detections, apply_blur=apply_privacy_blur)
 
@@ -169,7 +164,7 @@ def watch_stream(source: str, duration_sec: int = 10, target_label: str = "bird"
     """Sample frames (~2 FPS) from a YouTube, RTSP, file, or synthetic source for up to 60s and return summary hits."""
     detector = _get_detector()
     capped_duration = max(1, min(60, int(duration_sec)))
-    vs = VideoSource(source)
+    vs = open_stream(source)
 
     os.makedirs(DATA_DIR, exist_ok=True)
     best_frame: np.ndarray | None = None
@@ -210,9 +205,9 @@ def watch_stream(source: str, duration_sec: int = 10, target_label: str = "bird"
         cv2.imwrite(snapshot_path, best_frame)
 
     return {
-        "source": source,
+        "source": redact_source_url(source),
         "duration_sec": capped_duration,
-        "target_label": target_label,
+        "target_label": redact_source_url(target_label),
         "frames_sampled": total_frames,
         "target_hits": total_hits,
         "peak_confidence": round(best_conf, 4) if best_conf >= 0.0 else 0.0,
@@ -242,6 +237,8 @@ def get_recent_detections(minutes: int = 60, label_filter: str = "") -> dict[str
         matched_events.append(
             {
                 "timestamp": ev.get("timestamp"),
+                "event": ev.get("event"),
+                "track_id": ev.get("track_id"),
                 "backend": ev.get("backend"),
                 "inference_ms": ev.get("inference_ms"),
                 "detections": dets,
@@ -250,7 +247,7 @@ def get_recent_detections(minutes: int = 60, label_filter: str = "") -> dict[str
 
     return {
         "minutes": minutes,
-        "label_filter": label_filter,
+        "label_filter": redact_source_url(label_filter),
         "event_count": len(matched_events),
         "label_counts": counts,
         "events": matched_events[-25:],
@@ -260,12 +257,12 @@ def get_recent_detections(minutes: int = 60, label_filter: str = "") -> dict[str
 def main() -> None:
     parser = argparse.ArgumentParser(description="coral-birdcam FastMCP server")
     parser.add_argument("--transport", choices=["stdio", "sse"], default="stdio")
-    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--host", default=os.getenv("HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
 
     if args.transport == "sse":
-        if hasattr(mcp, "settings"):
+        if hasattr(mcp, "settings") and hasattr(mcp.settings, "host"):
             mcp.settings.host = args.host
             mcp.settings.port = args.port
             mcp.run(transport="sse")
