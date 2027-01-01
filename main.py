@@ -3,13 +3,17 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import sys
 
 from dotenv import load_dotenv
 
-from birdcam.classifier import DEFAULT_LABELS, BirdSpeciesClassifier
-from birdcam.detector import BirdDetector
-from birdcam.pipeline import BirdcamPipeline
-from birdcam.sources import VideoSource, configure_ffmpeg_logging
+# Windows OpenCV can read FFmpeg settings as soon as cv2 is imported.
+if __name__ == "__main__":
+    load_dotenv()
+if "--verbose-ffmpeg" in sys.argv:
+    os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "32")
+else:
+    os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "16")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -68,8 +72,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--species-device", choices=["auto", "edgetpu", "cpu"], default="auto")
     parser.add_argument("--species-model")
-    parser.add_argument("--species-labels", default=DEFAULT_LABELS)
-    parser.add_argument("--species-threshold", type=float, default=0.65)
+    parser.add_argument("--species-labels")
+    parser.add_argument("--species-threshold", type=float, default=0.45)
     parser.add_argument("--no-species", action="store_true")
     parser.add_argument(
         "--mock-detector",
@@ -93,7 +97,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    load_dotenv()
+    from birdcam.classifier import DEFAULT_LABELS, BirdSpeciesClassifier
+    from birdcam.detector import BirdDetector
+    from birdcam.pipeline import BirdcamPipeline
+    from birdcam.sources import VideoSource, configure_ffmpeg_logging
+
     args = build_parser().parse_args()
 
     source_uri = _resolve_source(args.source)
@@ -109,7 +117,11 @@ def main() -> None:
     classifier = None
     if not args.no_species:
         classifier = BirdSpeciesClassifier(
-            args.species_model, args.species_labels, args.species_device, detector.delegate, detector.tpu_lock
+            args.species_model,
+            args.species_labels or DEFAULT_LABELS,
+            args.species_device,
+            detector.delegate,
+            detector.tpu_lock,
         )
     video_source = VideoSource(source_uri)
     pipeline = BirdcamPipeline(

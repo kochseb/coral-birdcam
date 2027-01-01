@@ -41,8 +41,23 @@ python main.py --source clip.mp4 --device cpu --species-device cpu
 - `YTDLP_BIN` kann direkt auf die ausführbare Datei zeigen. Ohne Vorgabe sucht Birdcam zuerst in der benachbarten `.venv`, dann in der aktiven Umgebung und im Suchpfad. `--verbose-ffmpeg` aktiviert zusätzliche Diagnosen. Eigene Werte für `OPENCV_FFMPEG_CAPTURE_OPTIONS` und `OPENCV_FFMPEG_LOGLEVEL` haben Vorrang.
 - `--tile-mode auto` verarbeitet auf der EdgeTPU ab 960 Pixel Bildbreite zusätzlich zum Gesamtbild abwechselnd zwei diagonal gegenüberliegende Ausschnitte. Mit `2x2` ist das auch auf der CPU möglich, mit `off` bleibt es beim Gesamtbild. Ab `--confidence 0.28` erscheint sofort ein grüner Rahmen, der nach dem letzten Treffer noch 0,65 Sekunden sichtbar bleibt.
 - `--output headless` aktualisiert `data/latest_annotated.jpg`. Für `window` ist OpenCV mit GUI nötig, für `youtube` FFmpeg und `YOUTUBE_STREAM_KEY`. Einstellungen aus `.env.example` bei Bedarf nach `.env` kopieren. Mit `ENABLE_PRIVACY_BLUR=true` werden erkannte Personen ab `--privacy-threshold 0.55` unabhängig von `--confidence` verpixelt.
-- `--species-device auto` bevorzugt die CPU, wenn die EdgeTPU bereits die Vogelerkennung ausführt. Bei freier TPU versucht Birdcam zuerst die TPU. `edgetpu` erzwingt den TPU-Versuch mit CPU-Rückfall, `cpu` nutzt ausschließlich die CPU. `--species-model` und `--species-labels` überschreiben die Standarddateien. Ab `--species-threshold 0.65` erscheint die Art im Bild. Ohne Artmodell oder mit `--no-species` bleibt die Vogelerkennung aktiv.
+- `--species-device auto` bevorzugt die CPU, wenn die EdgeTPU bereits die Vogelerkennung ausführt. Bei freier TPU versucht Birdcam zuerst die TPU. `edgetpu` erzwingt den TPU-Versuch mit CPU-Rückfall, `cpu` nutzt ausschließlich die CPU. `--species-model` und `--species-labels` überschreiben die Standarddateien. Ab `--species-threshold 0.45` erscheint der Artname mit dem gemeinsamen Ergebnis der letzten bis zu fünf Vorhersagen. Ab 15 % und unter dieser Schwelle erscheint eine Vermutung wie `bird 95% | White-necked Jacobin? 24%`. Nur bestätigte Arten werden als Artbestimmung protokolliert. Ohne Artmodell oder mit `--no-species` bleibt die Vogelerkennung aktiv.
 - `data/runtime_status.json` enthält den letzten Betriebsstatus. `data/detections.jsonl` protokolliert Sichtungen ab zwei Treffern innerhalb einer aktiven Spur (auch mit Lücken) und spätere Artbestimmungen einmalig (10 MiB plus eine Sicherung). Für unsichere Erkennungen bleiben die letzten 200 JPEGs in `snapshots/` erhalten.
+
+## Live-Einstellungen und TPU-Monitor
+
+Im MJPEG-Dashboard lassen sich die Erkennungsschwelle und der Kachelmodus während des Betriebs ändern. Eigene Startwerte für `--confidence` bleiben im Menü auswählbar. `POST /api/settings` akzeptiert beispielsweise `{"confidence": 0.42, "tile_mode": "off"}`. Änderungen gelten ab dem nächsten Bild bis zum Neustart. Die API begrenzt die Erkennungsschwelle auf 0,15 bis 0,85. Die Schwellen für Personenverpixelung und Artbestimmung bleiben unverändert.
+
+Für eine laufende Anzeige in einem zweiten PowerShell-Fenster genügt Python ohne Zusatzpakete.
+
+```powershell
+python scripts/tpu_top.py
+```
+
+Der Monitor liest standardmäßig `http://127.0.0.1:8080/health.json` und bei Bedarf `data/runtime_status.json`. Mit `--url` lässt sich ein anderer Endpunkt wählen. Für den Headless-Betrieb liest `python scripts/tpu_top.py --status-file data/runtime_status.json --once` einmalig die zuletzt geschriebene Datei. Ohne `--once` aktualisiert sich die Anzeige jede Sekunde, einstellbar über `--interval`. Die Datei folgt dem Schreibintervall `LOG_INTERVAL_SEC`.
+
+- `tpu_load_pct` schätzt den Zeitanteil der TPU-Inferenzen in der letzten Sekunde aus der gemessenen Laufzeit. Dazu zählen Vollbild, Kacheln und gegebenenfalls die Artbestimmung auf der TPU. `tpu_passes_per_sec` zählt diese Durchläufe, `per_pass_ms` zeigt ihre mittlere Dauer. `inference_ms` ist die gesamte Erkennungszeit des letzten Bilds. `cpu_species_ms` zeigt separat die Dauer der letzten CPU-Klassifikation.
+- `last_top_species` und `last_top_species_conf` zeigen die letzte gültige Einzelvorhersage vor der Abstimmung. Unter Linux liefert `/sys/class/apex/apex_0/temp` bei Verfügbarkeit die Chiptemperatur. Unter Windows bleibt `tpu_temp_c` leer. Eine auslesbare lokale ACPI-Temperatur kennzeichnet der Monitor separat als `System zone`.
 
 ## MCP und Offline-Test
 

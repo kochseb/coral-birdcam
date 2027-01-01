@@ -9,7 +9,11 @@ header,footer,.controls{display:flex;align-items:center;gap:.8rem}
 header,footer{justify-content:space-between;flex-wrap:wrap}
 h1{font-size:1.45rem;margin:0}output{color:#86e5b3}
 img{display:block;width:100%;min-height:120px;border-radius:12px;background:#080b09;margin:1.4rem 0}
-footer{color:#bdd0c9}.controls{margin-top:1rem;gap:.5rem}
+footer{color:#bdd0c9}.controls{margin-top:1rem;gap:.5rem;flex-wrap:wrap}
+.camera,.settings{display:flex;align-items:center;gap:.5rem;min-width:0}
+.camera{flex:1 1 22rem;max-width:38.25rem}.settings{flex:0 1 auto}
+#source{flex:1}#tiles{flex:none}
+@media(max-width:500px){.settings{width:100%}#confidence{flex:1}.settings select{font-size:.875rem;padding:0 .4rem}}
 select,button,a{box-sizing:border-box;height:42px;border:1px solid #3b524b;border-radius:8px;
   background:#1b2926;color:#e5efeb;cursor:pointer;font:inherit}
 select{max-width:32rem;min-width:0;padding:0 .7rem;text-overflow:ellipsis}
@@ -22,18 +26,34 @@ button,a{flex:none;width:42px;text-align:center;line-height:38px;font-size:1.3re
 <img id="feed" src="/stream.mjpg" alt="Live camera feed">
 <footer><span id="weather"></span><span id="backend"></span></footer>
 <div class="controls">
-  <select id="source" aria-label="Live bird stream" disabled><option>Loading streams…</option></select>
-  <button id="reload" title="Reload live bird streams" aria-label="Reload live bird streams" disabled>↻</button>
-  <a id="open" title="Open on YouTube" aria-label="Open on YouTube" target="_blank" rel="noopener noreferrer" hidden>
-    <svg width="20" height="20" viewBox="0 0 20 20" style="vertical-align:middle" aria-hidden="true">
-      <path d="M4 16L16 4M5 4H16V15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-    </svg>
-  </a>
+  <div class="camera">
+    <select id="source" aria-label="Live bird stream" disabled><option>Loading streams…</option></select>
+    <button id="reload" title="Reload live bird streams" aria-label="Reload live bird streams" disabled>↻</button>
+    <a id="open" title="Open on YouTube" aria-label="Open on YouTube" target="_blank" rel="noopener noreferrer" hidden>
+      <svg width="20" height="20" viewBox="0 0 20 20" style="vertical-align:middle" aria-hidden="true">
+        <path d="M4 16L16 4M5 4H16V15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </a>
+  </div>
+  <div class="settings">
+    <select id="confidence" aria-label="Detection confidence" disabled>
+      <option value="0.22">Conf 0.22 (Distant / Small)</option>
+      <option value="0.30">Conf 0.30 (Balanced)</option>
+      <option value="0.42">Conf 0.42 (Close-up / Clean)</option>
+      <option value="0.55">Conf 0.55 (Strict)</option>
+    </select>
+    <select id="tiles" aria-label="Tile mode" disabled>
+      <option value="auto">Tiles auto</option>
+      <option value="off">Tiles off</option>
+      <option value="2x2">Tiles 2×2</option>
+    </select>
+  </div>
 </div>
 <small id="notice" role="status"></small>
 <script>
 const byId = id => document.getElementById(id);
 const select = byId('source'), reload = byId('reload'), link = byId('open'), feed = byId('feed');
+const confidence = byId('confidence'), tiles = byId('tiles');
 const youtube = /^https:\/\/(www\.)?youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}$/;
 let current, listKey, switching = false, generation = 0, timer, reconnectTimer;
 function reconnect(){
@@ -61,7 +81,14 @@ function render(state){
   if(!state.switching && (switching || (current && current !== state.source))) reconnect();
   current = state.source;
   switching = state.switching;
-  select.disabled = switching;
+  let preset = Array.from(confidence.options).find(opt => Number(opt.value) === state.confidence);
+  if(!preset){
+    preset = new Option('Conf ' + state.confidence + ' (Custom)', state.confidence);
+    confidence.add(preset);
+  }
+  confidence.value = preset.value;
+  tiles.value = state.tile_mode;
+  select.disabled = confidence.disabled = tiles.disabled = switching;
   reload.disabled = switching || state.discovering;
   byId('notice').textContent = state.error || (state.discovering ? 'Finding live streams…' : '');
 }
@@ -70,9 +97,10 @@ async function refresh(action, body){
   clearTimeout(timer);
   const request = ++generation;
   if(action){
-    select.disabled = reload.disabled = true;
+    select.disabled = reload.disabled = confidence.disabled = tiles.disabled = true;
     switching = action === 'source';
-    byId('notice').textContent = switching ? 'Switching camera…' : 'Finding live streams…';
+    byId('notice').textContent = action === 'settings' ? 'Updating settings…' :
+      switching ? 'Switching camera…' : 'Finding live streams…';
   }
   try {
     const options = {cache:'no-store', signal:AbortSignal.timeout(action ? 16000 : 5000)};
@@ -84,14 +112,18 @@ async function refresh(action, body){
     const response = await fetch('/api/' + (action || 'streams'), options);
     const state = await response.json();
     if(request !== generation) return;
-    if(!state.streams) throw Error();
+    if(!state.streams){
+      byId('notice').textContent = state.error || 'Update failed';
+      return;
+    }
     render(state);
     if(response.status === 429) byId('notice').textContent = 'Please wait 10 seconds between searches.';
     const health = await (await fetch('/health.json', {cache:'no-store', signal:AbortSignal.timeout(5000)})).json();
     if(request !== generation) return;
     byId('status').textContent = switching ? 'Switching camera…' : health.status;
     byId('weather').textContent = !switching && health.source === current ? health.weather || '' : '';
-    byId('backend').textContent = health.backend || '';
+    const load = Number.isFinite(health.tpu_load_pct) ? ' · TPU ' + health.tpu_load_pct.toFixed(0) + '%' : '';
+    byId('backend').textContent = (health.backend || '') + load;
   } catch {
     if(request === generation) byId('status').textContent = 'Reconnecting…';
   } finally {
@@ -100,6 +132,8 @@ async function refresh(action, body){
     }
   }
 }
+confidence.onchange = () => refresh('settings', {confidence:Number(confidence.value)});
+tiles.onchange = () => refresh('settings', {tile_mode:tiles.value});
 reload.onclick = () => refresh('streams/refresh');
 select.onchange = () => {
   if(select.value === 'reload'){

@@ -38,6 +38,10 @@ class Detection:
     confidence: float
     bbox_xyxy: tuple[int, int, int, int]
 
+    @property
+    def text(self) -> str:
+        return f"{self.label} {self.confidence:.0%}"
+
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["bbox_xyxy"] = list(self.bbox_xyxy)
@@ -49,6 +53,36 @@ class DetectionResult:
     detections: list[Detection]
     inference_ms: float
     backend: str
+
+
+def box_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> tuple[float, float]:
+    """Return IoU and the fraction of the smaller box covered (IoMin)."""
+    width = min(a[2], b[2]) - max(a[0], b[0])
+    height = min(a[3], b[3]) - max(a[1], b[1])
+    if width <= 0 or height <= 0:
+        return 0.0, 0.0
+    intersection = width * height
+    area_a = (a[2] - a[0]) * (a[3] - a[1])
+    area_b = (b[2] - b[0]) * (b[3] - b[1])
+    return intersection / (area_a + area_b - intersection), intersection / min(area_a, area_b)
+
+
+def _nms_detections(detections: list[Detection]) -> list[Detection]:
+    kept: list[Detection] = []
+    for det in sorted(detections, key=lambda d: d.confidence, reverse=True):
+        label = det.label.strip().lower()
+        threshold = 0.38 if label == "bird" else 0.45
+        for higher in kept:
+            if higher.class_id != det.class_id:
+                continue
+            iou, io_min = box_overlap(higher.bbox_xyxy, det.bbox_xyxy)
+            # This also rejects giant low-score feeder boxes enclosing >=75%
+            # of a kept bird: the kept bird is then the smaller box.
+            if iou > threshold or (label in ("bird", "person") and io_min >= 0.65):
+                break
+        else:
+            kept.append(det)
+    return kept
 
 
 def load_labels(labels_path: str | None, layout: str = "yolo") -> dict[int, str]:
@@ -395,12 +429,12 @@ class BirdDetector:
         frame_h, frame_w = frame.shape[:2]
         input_data, input_w, input_h = self._preprocess(frame)
 
-        t0 = time.perf_counter()
         with self.tpu_lock:
+            t0 = time.perf_counter()
             self.interpreter.set_tensor(self.input_details[0]["index"], input_data)
             self.interpreter.invoke()
             tensors = [self.interpreter.get_tensor(d["index"]) for d in self.output_details]
-        inference_ms = (time.perf_counter() - t0) * 1000.0
+            inference_ms = (time.perf_counter() - t0) * 1000.0
         threshold = self.confidence_threshold
         if self.enable_privacy_blur:
             threshold = min(threshold, self.privacy_threshold)

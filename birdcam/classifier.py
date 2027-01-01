@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,6 @@ import numpy as np
 
 from .detector import (
     _dequantize_tensor,
-    _quantization,
     _resolve_interpreter_api,
     edgetpu_library,
 )
@@ -117,21 +117,18 @@ class BirdSpeciesClassifier:
         shape = self.input.get("shape", (1, 224, 224, 3))
         rgb = cv2.cvtColor(cv2.resize(square, (int(shape[2]), int(shape[1]))), cv2.COLOR_BGR2RGB)
         dtype = self.input["dtype"]
-        if dtype in (np.uint8, np.int8):
-            # MobileNet expects (pixel - 128) / 128. For the shipped uint8
-            # model (scale 1/128, zero 128), the raw RGB bytes already match.
-            default_zero = 128 if dtype == np.uint8 else 0
-            scale, zero = _quantization(self.input) or (1 / 128, default_zero)
-            if dtype != np.uint8 or (scale, zero) != (1 / 128, 128):
-                values = (rgb.astype(np.float32) - 128) / (128 * scale) + zero
-                limits = np.iinfo(dtype)
-                rgb = np.clip(np.rint(values), limits.min, limits.max).astype(dtype)
-        else:
-            rgb = (rgb.astype(dtype) - 128) / 128
+        # Coral uint8 models take the RGB bytes directly, independent of
+        # quantization metadata. Only signed and float models need conversion.
+        if dtype == np.int8:
+            rgb = (rgb.astype(np.int16) - 128).astype(np.int8)
+        elif dtype == np.float32:
+            rgb = rgb.astype(np.float32) / 127.5 - 1.0
         with self._lock:
+            start = time.perf_counter()
             self.interpreter.set_tensor(self.input["index"], rgb[None])
             self.interpreter.invoke()
             output = self.interpreter.get_tensor(self.output["index"])
+            self.last_inference_ms = (time.perf_counter() - start) * 1000
         scores = _dequantize_tensor(output, self.output).ravel()
         idx = int(scores.argmax())
         label = self.labels.get(idx)

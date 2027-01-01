@@ -28,6 +28,7 @@ from birdcam.detector import (
     BirdDetector,
     Detection,
     DetectionResult,
+    _nms_detections,
     _resolve_interpreter_api,
     edgetpu_library,
     load_labels,
@@ -42,10 +43,18 @@ from birdcam.discovery import (
     discover_streams,
 )
 from birdcam.mcp_inputs import open_stream
-from birdcam.pipeline import BirdcamPipeline, MJPEGServer, apply_privacy_blur
+from birdcam.metrics import InferenceMetrics
+from birdcam.pipeline import (
+    BirdcamPipeline,
+    DashboardHTTPServer,
+    MJPEGServer,
+    apply_privacy_blur,
+)
 from birdcam.sources import VideoSource, redact_source_url, resolve_ytdlp_command
+from birdcam.tracking import Track, Tracker
 from birdcam.weather import Weather, wmo_label
 from main import build_parser
+from scripts import tpu_top
 
 
 def test_parse_ssd_outputs() -> None:
@@ -361,9 +370,9 @@ def test_snapshot_cap_and_one_to_one(tmp_path):
     old = shots / "old.jpg"
     old.touch()
     os.utime(old, (1, 1))
-    birds = [Detection(15, "bird", 0.4, (i, 10, i + 80, 90)) for i in (0, 8)]
+    birds = [Detection(15, "bird", 0.4, (i, 10, i + 80, 90)) for i in (0, 48)]
     detector.detect = lambda _: DetectionResult(birds, 0, "mock")
-    frame = np.zeros((100, 100, 3), np.uint8)
+    frame = np.zeros((100, 140, 3), np.uint8)
     pipeline.process_frame(frame)
     files = set(shots.glob("*.jpg"))
     assert len(files) == 2 and old not in files
@@ -610,7 +619,7 @@ def test_species_auto_cpu_legacy_quantization(tmp_path, monkeypatch, caplog):
     assert classifier.delegate is None and len(classifier.labels) == 964
     crop = np.full((64, 64, 3), 64, np.uint8)
     assert classifier.classify_crop(crop) == ("Bird 963", 0.875)
-    assert np.all(engine.set_tensor.call_args.args[1] == 96)
+    assert np.all(engine.set_tensor.call_args.args[1] == 64)
     scores[0, 964] = 255
     assert classifier.classify_crop(crop) is None
 
@@ -628,11 +637,14 @@ def test_real_species_cpu_if_installed():
         1,
         965,
     )
-    crop = np.random.default_rng(42).integers(0, 256, (128, 128, 3), dtype=np.uint8)
+    assert classifier.input["dtype"] == np.uint8
+    crop = np.random.default_rng(42).integers(0, 256, (150, 150, 3), dtype=np.uint8)
     result = classifier.classify_crop(crop)
+    pixels = classifier.interpreter.get_tensor(classifier.input["index"])[0]
+    assert np.array_equal(pixels, cv2.resize(crop, (224, 224))[:, :, ::-1])
     output = classifier.interpreter.get_tensor(classifier.output["index"]).ravel()
     idx = int(output.argmax())
-    assert output.max() > 0
+    assert output.max() / 256 > 0.02 and output.max() > 10 * output.mean()
     if idx in classifier.labels:
         assert result == (classifier.labels[idx], float(output[idx]) / 256)
     else:
@@ -671,6 +683,7 @@ def test_rotating_tiles_and_classwise_nms(tmp_path):
         ((300, 600), 2),
     ]
     assert even.inference_ms == 20.1
+    assert pipeline._health("live")["tpu_passes_per_sec"] == 6
     assert [(d.class_id, d.bbox_xyxy) for d in even.detections] == [
         (15, (421, 221, 481, 281)),
         (0, (421, 221, 481, 281)),
@@ -760,14 +773,17 @@ def test_discovery_validates_live_results_and_preserves_presets(monkeypatch):
     assert run.call_args.kwargs["timeout"] == 12
 
 
-def test_dashboard_api_offline(monkeypatch):
+def test_dashboard_api_offline(monkeypatch, tmp_path):
     server = Mock()
-    monkeypatch.setattr("birdcam.pipeline.ThreadingHTTPServer", server)
+    monkeypatch.setattr("birdcam.pipeline.DashboardHTTPServer", server)
     monkeypatch.setattr("birdcam.discovery.discover_streams", lambda: list(PRESETS))
     registry = StreamRegistry("rtsp://user:secret@camera/live", "Berlin")
     start = Mock()
     monkeypatch.setattr(registry, "refresh", start)
-    mjpeg = MJPEGServer(registry)
+    detector = BirdDetector(mock=True, confidence_threshold=0.33)
+    pipeline = pipeline_for(tmp_path, detector, enable_privacy_blur=True)
+    mjpeg = MJPEGServer(registry, pipeline.settings, pipeline.metrics)
+    mjpeg.update_health(pipeline._health("live"))
     start.assert_called_once_with(background=True)
     monkeypatch.delattr(registry, "refresh")
     handler = server.call_args.args[1]
@@ -787,6 +803,29 @@ def test_dashboard_api_offline(monkeypatch):
 
     code, state = request("GET", "/api/streams")
     assert code == 200 and state["city"] == "Berlin"
+    assert state["confidence"] == 0.33 and state["species_threshold"] == 0.45
+    assert state["tile_mode"] == "auto"
+    code, updated = request("POST", "/api/settings", {"confidence": 0.42, "tile_mode": "off"})
+    assert code == 200 and updated["confidence"] == detector.confidence_threshold == 0.42
+    assert updated["tile_mode"] == pipeline.tile_mode == "off"
+    for bad in [
+        {}, {"privacy_threshold": 0.2}, {"confidence": "0.5"}, {"confidence": True},
+        {"confidence": float("nan")}, {"confidence": 0.7, "tile_mode": "bad"},
+    ]:
+        assert request("POST", "/api/settings", bad)[0] == 400
+    assert detector.confidence_threshold == 0.42 and pipeline.tile_mode == "off"
+    for value, expected in [(0, 0.15), (10, 0.85)]:
+        assert request("POST", "/api/settings", {"confidence": value})[1]["confidence"] == expected
+        for path in ("/health.json", "/api/streams"):
+            current = request("GET", path)[1]
+            assert current["confidence"] == expected and current["tile_mode"] == "off"
+            assert current["species_threshold"] == 0.45
+    assert detector.privacy_threshold == pipeline.privacy_threshold == 0.55
+    sock = Mock()
+    sock.makefile.return_value = io.BytesIO(b"GET /stream.mjpg HTTP/1.0\r\n\r\n")
+    sock.sendall.side_effect = ConnectionAbortedError(10053, "disconnected")
+    handler(sock, ("127.0.0.1", 1), server)
+    assert sock.sendall.called
     assert "secret" not in str(state) and state["streams"][0]["url"] == state["source"]
     assert request("POST", "/api/streams/refresh")[0] == 200
     assert request("POST", "/api/streams/refresh")[0] == 429
@@ -856,3 +895,175 @@ def test_unknown_camera_clears_weather(tmp_path, monkeypatch):
     pipeline._switch_source(pipeline.streams.pending)
     old_weather.close.assert_called_once()
     assert pipeline.weather is None and pipeline.streams.state()["city"] == ""
+
+
+@pytest.mark.parametrize("dtype, expected", [
+    (np.uint8, [255, 128, 0]), (np.int8, [127, 0, -128]), (np.float32, [1.0, 128 / 127.5 - 1, -1.0])
+])
+def test_species_pixel_contract(dtype, expected):
+    classifier = BirdSpeciesClassifier.__new__(BirdSpeciesClassifier)
+    classifier.enabled = True
+    classifier.input = {"index": 0, "dtype": dtype, "quantization": (0.01, 128)}
+    classifier.output = {"index": 1}
+    classifier._lock = threading.Lock()
+    classifier.labels = {0: "Finch"}
+    classifier.interpreter = Mock()
+    classifier.interpreter.get_tensor.return_value = np.array([[0.7]], np.float32)
+    classifier.classify_crop(np.full((64, 64, 3), (0, 128, 255), np.uint8))
+    pixels = classifier.interpreter.set_tensor.call_args.args[1]
+    assert pixels.dtype == dtype
+    np.testing.assert_allclose(pixels[0, 0, 0], expected, atol=1e-6)
+
+
+@pytest.mark.parametrize("score,text", [
+    (None, "bird 95%"), (0.149, "bird 95%"), (0.15, "bird 95% | Jacobin? 15%"),
+    (0.24, "bird 95% | Jacobin? 24%"), (0.45, "Jacobin 45%"), (0.62, "Jacobin 62%"),
+])
+def test_species_label_tiers(score, text):
+    track = Track(1, (20, 30, 80, 90), 0.95, 15, 0, 0.65)
+    if score is not None:
+        track.votes.append(("Jacobin", score))
+    assert track.display(build_parser().parse_args([]).species_threshold).text == text
+
+
+def test_candidate_worker_status_and_events(tmp_path):
+    classifier = Mock(enabled=True, backend="cpu", classify_crop=Mock(return_value=("Jacobin", 0.24)))
+    detector = BirdDetector(mock=True)
+    bird = Detection(15, "bird", 0.95, (130, 40, 230, 100))
+    detector.detect = lambda _: DetectionResult([bird], 1, "mock")
+    pipeline = pipeline_for(tmp_path, detector, classifier=classifier, log_interval_sec=0)
+    frame = np.arange(150 * 300 * 3, dtype=np.uint8).reshape((150, 300, 3))
+    try:
+        pipeline.process_frame(frame)
+        pipeline.worker.jobs.join()
+        pipeline.process_frame(frame)
+        assert np.array_equal(classifier.classify_crop.call_args.args[0], frame[31:109, 115:245])
+        track = pipeline.tracker.tracks[1]
+        assert track.display(0.45).text == "bird 95% | Jacobin? 24%"
+        health = pipeline._heartbeat("live")
+        assert health == json.loads(pipeline.status_path.read_text())
+        assert health["last_top_species"] == "Jacobin" and health["last_top_species_conf"] == 0.24
+        assert health["tpu_load_pct"] == health["tpu_passes_per_sec"] == 0
+        assert health["cpu_species_ms"] > 0
+        assert not track.species_logged
+        assert "species" not in json.loads(Path(pipeline.jsonl_path).read_text())["detections"][0]
+        track.votes.append(("Jacobin", 1.0))
+        pipeline.process_frame(frame)
+        assert track.species_logged and track.display(0.45).text == "Jacobin 62%"
+    finally:
+        pipeline.worker.close()
+
+
+def test_containment_nms_and_tracking():
+    body = Detection(15, "bird", 0.95, (0, 0, 100, 100))
+    head = Detection(15, "bird", 0.86, (10, 10, 45, 50))
+    other = Detection(15, "bird", 0.83, (120, 0, 220, 100))
+    giant = Detection(15, "bird", 0.35, (0, 0, 240, 150))
+    person = Detection(0, "person", 0.7, body.bbox_xyxy)
+    partial = Detection(0, "person", 0.6, head.bbox_xyxy)
+    # IoU 0.40, IoMin 0.57. Only the bird IoU threshold should suppress this.
+    shifted = Detection(15, "bird", 0.78, (43, 0, 143, 100))
+    assert _nms_detections([shifted, body]) == [body]
+    assert _nms_detections([partial, giant, other, head, body, person]) == [body, other, person]
+    boundary = Detection(15, "bird", 0.50, (87, 0, 107, 20))
+    assert _nms_detections([boundary, body]) == [body]
+    tracker = Tracker(0.65)
+    tracker.update([body], 0)
+    assert len(tracker.update([body, head], 0.1)) == 1
+    assert len(tracker.update([head], 0.2)) == 1
+    assert list(tracker.tracks) == [1] and tracker.tracks[1].hits == 3
+
+
+def test_rolling_tpu_load_and_temperature(monkeypatch):
+    now = [2.0]
+    monkeypatch.setattr("birdcam.metrics.time.monotonic", lambda: now[0])
+    probe = Mock(return_value=52.5)
+    monkeypatch.setattr("birdcam.metrics.apex_temperature", probe)
+    metrics = InferenceMetrics()
+    for _ in range(41 * 3):
+        metrics.record_tpu(6.2)
+    metrics.record_cpu_species(11.4)
+    state = metrics.snapshot()
+    assert state["tpu_load_pct"] == 76.26 and state["tpu_passes_per_sec"] == 123
+    assert state["per_pass_ms"] == 6.2 and state["cpu_species_ms"] == 11.4
+    assert state["tpu_temp_c"] == 52.5
+    now[0] = 2.5
+    metrics.record_tpu(300)
+    assert metrics.snapshot()["tpu_load_pct"] == 100
+    assert probe.call_count == 1
+    now[0] = 3.0
+    assert metrics.snapshot()["tpu_load_pct"] == 30
+    now[0] = 3.5
+    assert metrics.snapshot()["per_pass_ms"] == 0
+
+
+def test_shared_tpu_species_included_in_load(tmp_path, monkeypatch):
+    monkeypatch.setattr("birdcam.metrics.time.monotonic", lambda: 10.0)
+    detector = BirdDetector(mock=True)
+    detector.backend = "coral_edgetpu_win"
+    detector.detect = lambda _: DetectionResult([Detection(15, "bird", 0.9, (5, 5, 75, 75))], 6, detector.backend)
+    classifier = Mock(enabled=True, backend="edgetpu", last_inference_ms=8.0)
+    classifier.classify_crop.return_value = ("Robin", 0.6)
+    pipeline = pipeline_for(tmp_path, detector, classifier=classifier)
+    try:
+        pipeline.process_frame(np.zeros((120, 120, 3), np.uint8))
+        pipeline.worker.jobs.join()
+        health = pipeline._health("live")
+        assert health["tpu_load_pct"] == 1.4 and health["tpu_passes_per_sec"] == 2
+        assert health["per_pass_ms"] == 7.0 and health["cpu_species_ms"] == 0.0
+    finally:
+        pipeline.worker.close()
+
+
+def test_tpu_top_once(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "status.json"
+    path.write_text(json.dumps({
+        "tpu_load_pct": 76.4, "tpu_passes_per_sec": 123, "per_pass_ms": 6.1, "fps": 41.2,
+        "cpu_species_ms": 11.4, "last_top_species": "Jacobin", "last_top_species_conf": 0.52,
+        "bird_count": 45, "tpu_temp_c": 51.2,
+    }))
+    monkeypatch.setattr(sys, "argv", ["tpu_top.py", "--status-file", str(path), "--once"])
+    monkeypatch.setattr(tpu_top, "urlopen", Mock(side_effect=AssertionError("unexpected network")))
+    assert tpu_top.main() == 0
+    line = capsys.readouterr().out
+    assert "TPU Load [########--] 76.4%" in line and "6.1 ms/pass (123/s)" in line
+    assert "Stage-2 CPU 11.4 ms" in line and "Top: Jacobin 52%" in line and "Sightings 45" in line
+    assert "51.2 C" in line
+
+
+def test_server_ignores_only_disconnects(monkeypatch):
+    report = Mock()
+    monkeypatch.setattr("http.server.ThreadingHTTPServer.handle_error", report)
+    server = DashboardHTTPServer.__new__(DashboardHTTPServer)
+    for exc in (ConnectionAbortedError(10053, "aborted"), ConnectionResetError(), BrokenPipeError(), TimeoutError()):
+        try:
+            raise exc
+        except OSError:
+            server.handle_error(None, None)
+    report.assert_not_called()
+    try:
+        raise RuntimeError("internal failure")
+    except RuntimeError:
+        server.handle_error(None, None)
+    report.assert_called_once()
+
+
+def test_windows_thermal_probe_is_optional_and_separate(monkeypatch):
+    from birdcam.metrics import apex_temperature
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    run = Mock(side_effect=[PermissionError(), Mock(stdout=b"3100")])
+    monkeypatch.setattr(tpu_top.subprocess, "run", run)
+    assert apex_temperature() is None
+    assert tpu_top.local_temperature() == ""
+    assert tpu_top.local_temperature().startswith("System zone 36.")
+    assert run.call_args.kwargs["capture_output"] and run.call_args.kwargs["timeout"] == 2
+
+
+def test_tpu_top_http_and_file_fallback(monkeypatch, tmp_path):
+    path = tmp_path / "status.json"
+    path.write_text('{"fps": 12}')
+    fetch = Mock(side_effect=[io.BytesIO(b'{"fps": 41}'), TimeoutError()])
+    monkeypatch.setattr(tpu_top, "urlopen", fetch)
+    assert tpu_top.read_status(tpu_top.DEFAULT_URL, path)["fps"] == 41
+    assert tpu_top.read_status(tpu_top.DEFAULT_URL, path)["fps"] == 12

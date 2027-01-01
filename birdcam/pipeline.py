@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import subprocess
+import sys
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,62 +18,65 @@ import cv2
 import numpy as np
 
 from .classifier import BirdSpeciesClassifier
-from .detector import BirdDetector, Detection, DetectionResult
+from .detector import BirdDetector, Detection, DetectionResult, _nms_detections
 from .discovery import Stream, StreamRegistry
+from .metrics import InferenceMetrics
 from .sources import VideoSource, redact_source_url
-from .tracking import SpeciesWorker, Track, Tracker, _compute_iou
+from .tracking import SpeciesWorker, Track, Tracker
 from .weather import Weather
 
 logger = logging.getLogger(__name__)
 
 
-def detect_tiled(detector: BirdDetector, frame: np.ndarray, frame_index: int) -> DetectionResult:
+def _detect_pass(
+    detector: BirdDetector, frame: np.ndarray, metrics: InferenceMetrics | None
+) -> DetectionResult:
+    result = detector.detect(frame)
+    if metrics is not None and "edgetpu" in result.backend:
+        metrics.record_tpu(result.inference_ms)
+    return result
+
+
+def detect_tiled(
+    detector: BirdDetector, frame: np.ndarray, frame_index: int, metrics: InferenceMetrics | None = None
+) -> DetectionResult:
     """Full frame plus alternating diagonals of a 2x2 grid with 20% overlap."""
-    full = detector.detect(frame)
+    full = _detect_pass(detector, frame, metrics)
     detections = list(full.detections)
     latency = full.inference_ms
     h, w = frame.shape[:2]
     tw, th = round(0.6 * w), round(0.6 * h)
     left, right = (0, w - tw) if frame_index % 2 == 0 else (w - tw, 0)
     for x, y in ((left, 0), (right, h - th)):
-        result = detector.detect(frame[y : y + th, x : x + tw])
+        result = _detect_pass(detector, frame[y : y + th, x : x + tw], metrics)
         latency += result.inference_ms
         for det in result.detections:
             x1, y1, x2, y2 = det.bbox_xyxy
             box = (x1 + x, y1 + y, x2 + x, y2 + y)
             detections.append(Detection(det.class_id, det.label, det.confidence, box))
 
-    kept: list[Detection] = []
-    for det in sorted(detections, key=lambda d: d.confidence, reverse=True):
-        if not any(
-            d.class_id == det.class_id and _compute_iou(d.bbox_xyxy, det.bbox_xyxy) > 0.45 for d in kept
-        ):
-            kept.append(det)
-    return DetectionResult(kept, round(latency, 3), full.backend)
+    return DetectionResult(_nms_detections(detections), round(latency, 3), full.backend)
 
 
 def _draw_detection_box(frame: np.ndarray, det: Detection) -> None:
     x1, y1, x2, y2 = det.bbox_xyxy
     cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 3)
-    label_text = f"{det.label} {det.confidence:.0%}"
-    font = cv2.FONT_HERSHEY_SIMPLEX
-    font_scale = 0.6
-    thickness = 2
-    (tw, th), baseline = cv2.getTextSize(label_text, font, font_scale, thickness)
-    pill_h = th + baseline + 8
-    pill_y2 = max(pill_h, y1 - 2)
-    pill_y1 = max(0, pill_y2 - pill_h)
-    pill_x2 = min(frame.shape[1], x1 + tw + 10)
-    cv2.rectangle(frame, (x1, pill_y1), (pill_x2, pill_y2), (0, 0, 0), -1)
-    cv2.putText(
-        frame,
-        label_text,
-        (x1 + 5, pill_y2 - baseline - 4),
-        font,
-        font_scale,
-        (0, 255, 0),
-        thickness,
-    )
+    font, scale, thickness = cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2
+    width = max(1, frame.shape[1] - 12)
+    text = det.text
+    lines = text.split(" | ") if cv2.getTextSize(text, font, scale, thickness)[0][0] > width else [text]
+    longest = max(lines, key=lambda line: cv2.getTextSize(line, font, scale, thickness)[0][0])
+    (tw, th), baseline = cv2.getTextSize(longest, font, scale, thickness)
+    if tw > width:
+        scale *= width / tw
+        (tw, th), baseline = cv2.getTextSize(longest, font, scale, thickness)
+    line_h = th + baseline + 8
+    left = max(0, min(x1, frame.shape[1] - tw - 10))
+    top = max(0, y1 - 2 - line_h * len(lines))
+    cv2.rectangle(frame, (left, top), (left + tw + 10, top + line_h * len(lines)), (0, 0, 0), -1)
+    for i, line in enumerate(lines):
+        origin = (left + 5, top + i * line_h + th + 4)
+        cv2.putText(frame, line, origin, font, scale, (0, 255, 0), thickness)
 
 
 def apply_privacy_blur(frame: np.ndarray, box: tuple[int, int, int, int] | list[int]) -> np.ndarray:
@@ -197,8 +203,25 @@ class YouTubeStreamer:
                 self.process.wait()
 
 
+_DISCONNECTS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)
+
+
+class DashboardHTTPServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # Disconnects can also happen in socket setup or finish(), outside handle().
+        if not isinstance(sys.exc_info()[1], _DISCONNECTS):
+            super().handle_error(request, client_address)
+
+
 class MJPEGServer:
-    def __init__(self, streams: StreamRegistry, host: str = "127.0.0.1", port: int = 8080) -> None:
+    def __init__(
+        self,
+        streams: StreamRegistry,
+        settings: Callable[..., dict],
+        metrics: InferenceMetrics,
+        host: str = "127.0.0.1",
+        port: int = 8080,
+    ) -> None:
         self.host = host
         self.port = port
         self._cond = threading.Condition()
@@ -218,7 +241,7 @@ class MJPEGServer:
             def handle(self):
                 try:
                     super().handle()
-                except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                except _DISCONNECTS:
                     pass
 
             def _json(self, data: dict, status: int = 200) -> None:
@@ -230,12 +253,15 @@ class MJPEGServer:
                 self.end_headers()
                 self.wfile.write(payload)
 
+            def _state(self) -> dict:
+                return {**streams.state(), **settings()}
+
             def do_POST(self) -> None:
                 if self.path == "/api/streams/refresh":
                     accepted = streams.refresh()
-                    self._json(streams.state(), 200 if accepted else 429)
+                    self._json(self._state(), 200 if accepted else 429)
                     return
-                if self.path != "/api/source":
+                if self.path not in ("/api/source", "/api/settings"):
                     self.send_error(404)
                     return
                 if self.headers.get_content_type() != "application/json":
@@ -248,11 +274,18 @@ class MJPEGServer:
                     body = json.loads(self.rfile.read(size))
                     if not isinstance(body, dict):
                         raise TypeError
+                    if self.path == "/api/settings":
+                        updated = settings(body)
+                        self._json({**streams.state(), **updated})
+                        return
                     accepted = streams.request_switch(body.get("url"), body.get("city", ""))
-                except (ValueError, TypeError, RecursionError):
-                    self._json({"error": "Invalid YouTube source or city"}, 400)
+                except (ValueError, TypeError, RecursionError, OverflowError):
+                    error = (
+                        "Invalid settings" if self.path == "/api/settings" else "Invalid YouTube source or city"
+                    )
+                    self._json({"error": error}, 400)
                     return
-                self._json(streams.state(), 202 if accepted else 409)
+                self._json(self._state(), 202 if accepted else 409)
 
             def do_GET(self) -> None:
                 if self.path == "/":
@@ -263,11 +296,13 @@ class MJPEGServer:
                     self.end_headers()
                     self.wfile.write(html)
                 elif self.path == "/api/streams":
-                    self._json(streams.state())
+                    self._json(self._state())
                 elif self.path == "/health.json":
                     with parent._cond:
                         health = parent._health
-                    self._json(health)
+                    # The capture thread may be blocked reconnecting. Age out
+                    # completed passes even when no new frame arrives.
+                    self._json({**health, **settings(), **metrics.snapshot()})
                 elif self.path.partition("?")[0] == "/stream.mjpg":
                     self.send_response(200)
                     self.send_header("Age", "0")
@@ -298,12 +333,12 @@ class MJPEGServer:
                             self.end_headers()
                             self.wfile.write(jpg)
                             self.wfile.write(b"\r\n")
-                    except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                    except _DISCONNECTS:
                         return
                 else:
                     self.send_error(404)
 
-        self._server = ThreadingHTTPServer((self.host, self.port), Handler)
+        self._server = DashboardHTTPServer((self.host, self.port), Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
         streams.refresh(background=True)
@@ -365,7 +400,7 @@ class BirdcamPipeline:
         host: str = "127.0.0.1",
         privacy_threshold: float = 0.55,
         classifier: BirdSpeciesClassifier | None = None,
-        species_threshold: float = 0.65,
+        species_threshold: float = 0.45,
         max_snapshots: int = 200,
         tile_mode: str = "auto",
     ) -> None:
@@ -388,7 +423,9 @@ class BirdcamPipeline:
         detector.privacy_threshold = privacy_threshold
         self.max_snapshots = max(0, max_snapshots)
         self.species_threshold = species_threshold
-        self.worker = SpeciesWorker(classifier) if classifier and classifier.enabled else None
+        self._settings_lock = threading.Lock()
+        self.metrics = InferenceMetrics()
+        self.worker = SpeciesWorker(classifier, self.metrics) if classifier and classifier.enabled else None
         self.tracker = Tracker(box_hold_sec)
         self.hud = HUDManager(detector.backend)
         self.tile_mode = tile_mode
@@ -411,7 +448,9 @@ class BirdcamPipeline:
 
     def _init_output(self, width: int, height: int, fps: int) -> None:
         if self.output_mode == "mjpeg":
-            self._mjpeg = MJPEGServer(self.streams, host=self.host, port=self.port)
+            self._mjpeg = MJPEGServer(
+                self.streams, self.settings, self.metrics, host=self.host, port=self.port
+            )
             self._set_weather(self.streams.state()["city"])
         elif self.output_mode == "youtube":
             if not self.youtube_stream_key:
@@ -440,6 +479,8 @@ class BirdcamPipeline:
         # release() leaves the original VideoSource able to reconnect on its
         # next get_frame(), including a fresh yt-dlp resolution on rollback.
         self.source.release()
+        if self.worker:
+            self.worker.last_top = None
         self.tracker.tracks.clear()  # Keep IDs monotonic to discard late worker votes.
         self._frame_index = 0
         candidate = None
@@ -460,8 +501,34 @@ class BirdcamPipeline:
         self.streams.complete(stream)
         return frame
 
+    def settings(self, changes: dict | None = None) -> dict:
+        """Validate the entire request before applying it between inference frames."""
+        with self._settings_lock:
+            if changes is not None:
+                if not changes or changes.keys() - {"confidence", "tile_mode"}:
+                    raise ValueError("Expected confidence or tile_mode")
+                mode = changes.get("tile_mode", self.tile_mode)
+                if mode not in ("auto", "off", "2x2"):
+                    raise ValueError("Invalid tile mode")
+                if "confidence" in changes:
+                    value = changes["confidence"]
+                    if type(value) not in (int, float) or not math.isfinite(value):
+                        raise ValueError("Expected finite confidence")
+                    self.detector.confidence_threshold = max(0.15, min(0.85, float(value)))
+                self.tile_mode = mode
+            return {
+                "confidence": self.detector.confidence_threshold,
+                "species_threshold": self.species_threshold,
+                "tile_mode": self.tile_mode,
+            }
+
     def _health(self, status: str) -> dict[str, Any]:
+        top = self.worker.last_top if self.worker else None
         return {
+            **self.settings(),
+            **self.metrics.snapshot(),
+            "last_top_species": top[0] if top else None,
+            "last_top_species_conf": top[1] if top else None,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "status": status,
             "backend": self.detector.backend,
@@ -522,20 +589,20 @@ class BirdcamPipeline:
         return det.label.strip().lower() == "bird"
 
     def process_frame(self, frame: np.ndarray) -> tuple[np.ndarray, DetectionResult]:
-        tiled = self.tile_mode == "2x2" or (
-            self.tile_mode == "auto" and frame.shape[1] >= 960 and "edgetpu" in self.detector.backend
-        )
-        result = (
-            detect_tiled(self.detector, frame, self._frame_index) if tiled else self.detector.detect(frame)
-        )
+        with self._settings_lock:
+            tiled = self.tile_mode == "2x2" or (
+                self.tile_mode == "auto" and frame.shape[1] >= 960 and "edgetpu" in self.detector.backend
+            )
+            confidence = self.detector.confidence_threshold
+            if tiled:
+                result = detect_tiled(self.detector, frame, self._frame_index, self.metrics)
+            else:
+                full = _detect_pass(self.detector, frame, self.metrics)
+                result = DetectionResult(_nms_detections(full.detections), full.inference_ms, full.backend)
         self._frame_index += 1
         self.hud.tpu_latency = result.inference_ms
         now = time.monotonic()
-        birds = [
-            d
-            for d in result.detections
-            if self._is_bird(d) and d.confidence >= self.detector.confidence_threshold
-        ]
+        birds = [d for d in result.detections if self._is_bird(d) and d.confidence >= confidence]
         seen = self.tracker.update(birds, now)
         if self.worker:
             self.worker.update(frame, self.tracker.tracks, seen, now)
