@@ -8,34 +8,19 @@ import threading
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
-import requests
 
+from .classifier import BirdSpeciesClassifier
 from .detector import BirdDetector, Detection, DetectionResult
-from .sources import VideoSource
+from .sources import VideoSource, redact_source_url
+from .tracking import SpeciesWorker, Track, Tracker
+from .weather import Weather
 
 logger = logging.getLogger(__name__)
-
-
-def _compute_iou(
-    box_a: tuple[int, int, int, int],
-    box_b: tuple[int, int, int, int],
-) -> float:
-    ax1, ay1, ax2, ay2 = box_a
-    bx1, by1, bx2, by2 = box_b
-    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
-    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
-    iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
-    inter = iw * ih
-    if inter <= 0:
-        return 0.0
-    area_a = max(0, ax2 - ax1) * max(0, ay2 - ay1)
-    area_b = max(0, bx2 - bx1) * max(0, by2 - by1)
-    union = area_a + area_b - inter
-    return inter / union if union > 0 else 0.0
 
 
 def _draw_detection_box(frame: np.ndarray, det: Detection) -> None:
@@ -80,55 +65,23 @@ def apply_privacy_blur(frame: np.ndarray, box: tuple[int, int, int, int] | list[
 
 
 class HUDManager:
-    def __init__(self, city_name: str, api_key: str | None, enable_privacy_blur: bool) -> None:
-        self.city_name = city_name
-        self.api_key = api_key or ""
-        self.enable_privacy_blur = enable_privacy_blur
-        self.weather_data = "Weather: Loading..."
-        self.last_weather_update = 0.0
+    def __init__(self, backend: str):
+        self.backend = backend
         self.bird_count = 0
         self.fps = 0.0
         self.tpu_latency = 0.0
 
-    def update_weather(self) -> None:
-        if time.time() - self.last_weather_update <= 900:
-            return
-        if not self.api_key or "your_" in self.api_key:
-            self.weather_data = f"Weather in {self.city_name}: 18C, Clear"
-        else:
-            try:
-                url = (
-                    f"http://api.openweathermap.org/data/2.5/weather"
-                    f"?q={self.city_name}&appid={self.api_key}&units=metric"
-                )
-                response = requests.get(url, timeout=5).json()
-                temp = response["main"]["temp"]
-                desc = response["weather"][0]["description"]
-                self.weather_data = f"Weather: {temp}C, {desc.capitalize()}"
-            except Exception:
-                self.weather_data = "Weather: Unavailable"
-        self.last_weather_update = time.time()
-
     def draw(self, frame: np.ndarray) -> None:
-        self.update_weather()
         h, w = frame.shape[:2]
-
-        overlay = frame.copy()
-        cv2.rectangle(overlay, (0, 0), (w, 40), (0, 0, 0), -1)
-        cv2.addWeighted(overlay, 0.5, frame, 0.5, 0, frame)
-
-        padding = 10
+        text = (
+            f"{self.fps:.1f} FPS | TPU {self.tpu_latency:.1f} ms | "
+            f"{self.backend} | Sightings {self.bird_count}"
+        )
         font = cv2.FONT_HERSHEY_SIMPLEX
-        cv2.putText(frame, self.weather_data, (padding, 25), font, 0.5, (255, 255, 255), 1)
-        cv2.putText(frame, f"Birds sighted: {self.bird_count}", (w // 3, 25), font, 0.5, (0, 255, 255), 1)
-
-        privacy_text = f"Privacy Filter: {'Active' if self.enable_privacy_blur else 'Off'}"
-        p_color = (0, 255, 0) if self.enable_privacy_blur else (0, 0, 255)
-        cv2.putText(frame, privacy_text, (2 * w // 3, 25), font, 0.5, p_color, 1)
-
-        cv2.rectangle(frame, (0, h - 25), (260, h), (0, 0, 0), -1)
-        sys_info = f"FPS: {self.fps:.1f} | TPU: {self.tpu_latency:.1f}ms"
-        cv2.putText(frame, sys_info, (padding, h - 8), font, 0.4, (200, 200, 200), 1)
+        width = cv2.getTextSize(text, font, 0.5, 1)[0][0]
+        scale = 0.5 * min(1, max(1, w - 24) / width)
+        cv2.rectangle(frame, (5, h - 33), (min(width + 19, w - 5), h - 5), (15, 20, 17), -1)
+        cv2.putText(frame, text, (12, h - 14), font, scale, (235, 245, 240), 1, cv2.LINE_AA)
 
 
 class YouTubeStreamer:
@@ -194,27 +147,32 @@ class YouTubeStreamer:
 
         command += ["-f", "flv", self.youtube_url]
         logger.info("Starting FFmpeg RTMP streamer (audio=%s)", self.enable_audio)
-        self.process = subprocess.Popen(command, stdin=subprocess.PIPE)
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     def send_frame(self, frame: np.ndarray) -> None:
         if self.process and self.process.poll() is None and self.process.stdin is not None:
             try:
                 self.process.stdin.write(frame.tobytes())
                 return
-            except Exception as exc:
-                logger.error("FFmpeg write failed: %s", exc)
+            except OSError:
+                logger.error("FFmpeg write failed")
         logger.warning("Restarting FFmpeg streamer...")
+        self.release()
         self._start_ffmpeg()
 
     def release(self) -> None:
         if self.process:
-            if self.process.stdin:
-                self.process.stdin.close()
-            self.process.wait()
+            try:
+                if self.process.stdin:
+                    self.process.stdin.close()
+                self.process.wait(timeout=5)
+            except (BrokenPipeError, subprocess.TimeoutExpired):
+                self.process.kill()
+                self.process.wait()
 
 
 class MJPEGServer:
-    def __init__(self, host: str = "0.0.0.0", port: int = 8080) -> None:
+    def __init__(self, host: str = "127.0.0.1", port: int = 8080) -> None:
         self.host = host
         self.port = port
         self._cond = threading.Condition()
@@ -229,16 +187,17 @@ class MJPEGServer:
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
+            timeout = 5
+
+            def handle(self):
+                try:
+                    super().handle()
+                except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                    pass
+
             def do_GET(self) -> None:
                 if self.path == "/":
-                    html = (
-                        "<!doctype html><html><head><title>coral-birdcam</title></head>"
-                        "<body style='font-family:sans-serif;background:#111;color:#eee;margin:2rem'>"
-                        "<h2>coral-birdcam Live</h2>"
-                        "<p><a href='/health.json' style='color:#6cf'>/health.json</a></p>"
-                        "<img src='/stream.mjpg' style='max-width:100%;border:1px solid #333'/>"
-                        "</body></html>"
-                    ).encode("utf-8")
+                    html = Path(__file__).with_name("live.html").read_bytes()
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(html)))
@@ -264,7 +223,10 @@ class MJPEGServer:
                         while not parent._stopped:
                             with parent._cond:
                                 parent._cond.wait_for(
-                                    lambda: parent._stopped or (parent._latest_jpeg is not None and parent._frame_seq != last_seq),
+                                    lambda last_seq=last_seq: (
+                                        parent._stopped
+                                        or (parent._latest_jpeg is not None and parent._frame_seq != last_seq)
+                                    ),
                                     timeout=1.0,
                                 )
                                 if parent._stopped:
@@ -279,7 +241,7 @@ class MJPEGServer:
                             self.end_headers()
                             self.wfile.write(jpg)
                             self.wfile.write(b"\r\n")
-                    except (BrokenPipeError, ConnectionResetError):
+                    except (BrokenPipeError, ConnectionResetError, TimeoutError):
                         return
                 else:
                     self.send_error(404)
@@ -288,6 +250,10 @@ class MJPEGServer:
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
         logger.info("MJPEG server listening on http://%s:%d", self.host, self.port)
+
+    def update_health(self, health):
+        with self._cond:
+            self._health = dict(health)
 
     def update(self, frame: np.ndarray, health: dict[str, Any]) -> None:
         ok, encoded = cv2.imencode(".jpg", frame)
@@ -325,28 +291,27 @@ class BirdcamPipeline:
         detector: BirdDetector,
         output_mode: str = "headless",
         port: int = 8080,
-        bird_class_id: int = 14,
-        person_class_id: int = 0,
         snapshot_threshold: float = 0.5,
         enable_privacy_blur: bool = False,
         enable_hud: bool = True,
         enable_audio: bool = False,
         youtube_stream_key: str | None = None,
-        weather_api_key: str | None = None,
         city_name: str = "Halle (Saale)",
         data_dir: str = "data",
         snapshots_dir: str = "snapshots",
         log_interval_sec: float = 5.0,
         box_hold_sec: float = 0.65,
         draw_all_classes: bool = False,
-        sighting_cooldown_sec: float = 5.0,
+        host: str = "127.0.0.1",
+        privacy_threshold: float = 0.55,
+        classifier: BirdSpeciesClassifier | None = None,
+        species_threshold: float = 0.70,
+        max_snapshots: int = 200,
     ) -> None:
         self.source = source
         self.detector = detector
         self.output_mode = output_mode
         self.port = port
-        self.bird_class_id = bird_class_id
-        self.person_class_id = person_class_id
         self.snapshot_threshold = snapshot_threshold
         self.enable_privacy_blur = enable_privacy_blur
         self.enable_hud = enable_hud
@@ -355,15 +320,21 @@ class BirdcamPipeline:
         self.data_dir = data_dir
         self.snapshots_dir = snapshots_dir
         self.log_interval_sec = log_interval_sec
-        self.box_hold_sec = box_hold_sec
         self.draw_all_classes = draw_all_classes
-        self.sighting_cooldown_sec = sighting_cooldown_sec
-
-        self.hud = HUDManager(city_name, weather_api_key, enable_privacy_blur)
-        self._last_log_time = 0.0
-        self._last_logged_labels: tuple[str, ...] | None = None
-        self._held_boxes: list[tuple[float, Detection]] = []
-        self._last_bird_sighting_time = -1e9
+        self.host = host
+        self.privacy_threshold = privacy_threshold
+        detector.enable_privacy_blur = enable_privacy_blur
+        detector.privacy_threshold = privacy_threshold
+        self.max_snapshots = max(0, max_snapshots)
+        self.species_threshold = species_threshold
+        self.worker = SpeciesWorker(classifier) if classifier and classifier.enabled else None
+        self.tracker = Tracker(box_hold_sec)
+        self.hud = HUDManager(detector.backend)
+        self.weather = Weather(city_name) if output_mode == "mjpeg" else None
+        self._last_status = -float("inf")
+        self._last_state = None
+        self.status_path = Path(data_dir) / "runtime_status.json"
+        self.safe_source = redact_source_url(source.raw_source)
 
         os.makedirs(self.data_dir, exist_ok=True)
         os.makedirs(self.snapshots_dir, exist_ok=True)
@@ -376,7 +347,8 @@ class BirdcamPipeline:
 
     def _init_output(self, width: int, height: int, fps: int) -> None:
         if self.output_mode == "mjpeg":
-            self._mjpeg = MJPEGServer(port=self.port)
+            self._mjpeg = MJPEGServer(host=self.host, port=self.port)
+            self.weather.thread.start()
         elif self.output_mode == "youtube":
             if not self.youtube_stream_key:
                 raise ValueError("YOUTUBE_STREAM_KEY is required for youtube output mode.")
@@ -390,137 +362,154 @@ class BirdcamPipeline:
                 camera_url=self.source.raw_source,
             )
 
-    def _maybe_log_event(self, result: DetectionResult) -> None:
-        now = time.time()
-        labels_key = tuple(sorted(d.label for d in result.detections))
-        if (
-            self._last_log_time > 0.0
-            and (now - self._last_log_time) < self.log_interval_sec
-            and labels_key == self._last_logged_labels
-        ):
-            return
-
-        event = {
+    def _health(self, status: str) -> dict[str, Any]:
+        return {
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            "source": self.source.raw_source,
-            "backend": result.backend,
-            "inference_ms": result.inference_ms,
-            "detections": [d.to_dict() for d in result.detections],
+            "status": status,
+            "backend": self.detector.backend,
+            "ready": self.detector.ready and status == "live",
+            "source": self.safe_source,
+            "fps": round(self.hud.fps, 2),
+            "inference_ms": self.hud.tpu_latency,
+            "bird_count": self.hud.bird_count,
+            "active_tracks": len(self.tracker.tracks),
         }
-        with open(self.jsonl_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(event) + "\n")
-        self._last_log_time = now
-        self._last_logged_labels = labels_key
 
-    def _is_bird(self, det: Detection) -> bool:
-        return det.label.lower() == "bird" or det.class_id == self.bird_class_id
+    def _heartbeat(self, status: str) -> dict[str, Any]:
+        health = self._health(status)
+        now = time.monotonic()
+        if status != self._last_state or now - self._last_status >= self.log_interval_sec:
+            tmp = self.status_path.with_suffix(f".{os.getpid()}.tmp")
+            try:
+                tmp.write_text(json.dumps(health), encoding="utf-8")
+                os.replace(tmp, self.status_path)
+            except OSError:
+                logger.warning("Cannot publish runtime status")
+            self._last_status = now
+            self._last_state = status
+        if self.weather:
+            health["weather"] = self.weather.text
+        return health
 
-    def _upsert_held_box(self, det: Detection, expires_at: float) -> None:
-        for idx, (_, existing) in enumerate(self._held_boxes):
-            if existing.class_id == det.class_id and _compute_iou(existing.bbox_xyxy, det.bbox_xyxy) > 0.3:
-                self._held_boxes[idx] = (expires_at, det)
-                return
-        self._held_boxes.append((expires_at, det))
+    def _log_track(self, track: Track, display: Detection):
+        if track.hits < 2:
+            return
+        if not track.sighting_logged:
+            self.hud.bird_count += 1
+            track.sighting_logged = True
+            kind = "sighting"
+        elif display.label != "bird" and not track.species_logged:
+            kind = "species"
+        else:
+            return
+        det = Detection(track.class_id, "bird", track.det_confidence, track.bbox_xyxy).to_dict()
+        if display.label != "bird":
+            track.species_logged = True
+            det.update(species=display.label, species_confidence=display.confidence)
+        event = dict(self._health("live"), event=kind, track_id=track.track_id, detections=[det])
+        line = (json.dumps(event) + "\n").encode()
+        path = Path(self.jsonl_path)
+        if path.exists() and path.stat().st_size + len(line) > 10 * 1024**2:
+            path.replace(self.jsonl_path + ".1")
+        with path.open("ab") as fh:
+            fh.write(line)
+
+    def _prune_snapshots(self):
+        files = sorted(Path(self.snapshots_dir).glob("*.jpg"), key=lambda p: (p.stat().st_mtime_ns, p.name))
+        for path in files[: max(0, len(files) - self.max_snapshots)]:
+            path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _is_bird(det: Detection) -> bool:
+        return det.label.strip().lower() == "bird"
 
     def process_frame(self, frame: np.ndarray) -> tuple[np.ndarray, DetectionResult]:
-        annotated = frame.copy()
-        result = self.detector.detect(annotated)
+        result = self.detector.detect(frame)
         self.hud.tpu_latency = result.inference_ms
-
         now = time.monotonic()
-        self._held_boxes = [(exp, d) for exp, d in self._held_boxes if exp > now]
-        had_active_bird = any(self._is_bird(d) for _, d in self._held_boxes)
+        birds = [
+            d
+            for d in result.detections
+            if self._is_bird(d) and d.confidence >= self.detector.confidence_threshold
+        ]
+        seen = self.tracker.update(birds, now)
+        if self.worker:
+            self.worker.update(frame, self.tracker.tracks, seen, now)
 
-        bird_detected = False
-        snapshot_candidates: list[Detection] = []
+        annotated = frame.copy()
         for det in result.detections:
-            if self.enable_privacy_blur and det.class_id == self.person_class_id and det.confidence > 0.4:
-                annotated = apply_privacy_blur(annotated, det.bbox_xyxy)
-                continue
+            if det.label.strip().lower() == "person":
+                if self.enable_privacy_blur and det.confidence >= self.privacy_threshold:
+                    apply_privacy_blur(annotated, det.bbox_xyxy)
+            elif self.draw_all_classes and not self._is_bird(det):
+                _draw_detection_box(annotated, det)
+        for track in self.tracker.tracks.values():
+            display = track.display(self.species_threshold)
+            self._log_track(track, display)
+            _draw_detection_box(annotated, display)
 
-            is_bird = self._is_bird(det)
-            if is_bird:
-                bird_detected = True
-                if det.confidence < self.snapshot_threshold:
-                    snapshot_candidates.append(det)
-
-            if is_bird or (self.draw_all_classes and det.class_id != self.person_class_id):
-                self._upsert_held_box(det, now + self.box_hold_sec)
-
-        for _, held_det in self._held_boxes:
-            _draw_detection_box(annotated, held_det)
-
-        for _ in snapshot_candidates:
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            snap_path = os.path.join(self.snapshots_dir, f"bird_lowconf_{ts}.jpg")
-            cv2.imwrite(snap_path, annotated)
-
-        if bird_detected and (
-            not had_active_bird or (now - self._last_bird_sighting_time) >= self.sighting_cooldown_sec
-        ):
-            self.hud.bird_count += 1
-            self._last_bird_sighting_time = now
-
+        for track in seen:
+            if (
+                self.max_snapshots
+                and track.det_confidence < self.snapshot_threshold
+                and now - track.last_snapshot >= 5
+            ):
+                name = f"bird_lowconf_{time.time_ns()}_{track.track_id}.jpg"
+                _atomic_write_jpeg(os.path.join(self.snapshots_dir, name), annotated)
+                track.last_snapshot = now
+                self._prune_snapshots()
         if self.enable_hud:
             self.hud.draw(annotated)
-
         return annotated, result
 
     def run(self, max_frames: int | None = None) -> int:
-        width, height, fps = self.source.get_dimensions()
-        self._init_output(width, height, fps)
-
         frames_processed = 0
-        last_time = time.time()
         try:
+            self._init_output(*self.source.get_dimensions())
+            self._prune_snapshots()
+            last_time = time.monotonic()
             while max_frames is None or frames_processed < max_frames:
                 frame = self.source.get_frame()
                 if frame is None:
-                    if max_frames is not None:
+                    if self.source.eof:
                         break
+                    self.tracker.update([], time.monotonic())
+                    health = self._heartbeat("reconnecting")
+                    if self._mjpeg:
+                        self._mjpeg.update_health(health)
                     continue
 
-                annotated, result = self.process_frame(frame)
+                annotated, _ = self.process_frame(frame)
                 frames_processed += 1
-
-                now = time.time()
+                now = time.monotonic()
                 dt = now - last_time
                 last_time = now
                 if dt > 0:
-                    self.hud.fps = 0.9 * self.hud.fps + 0.1 * (1.0 / dt)
-
-                self._maybe_log_event(result)
-
+                    self.hud.fps = 0.9 * self.hud.fps + 0.1 / dt
+                health = self._heartbeat("live")
                 if self.output_mode == "headless":
                     _atomic_write_jpeg(self.latest_frame_path, annotated)
-                elif self.output_mode == "mjpeg" and self._mjpeg is not None:
-                    self._mjpeg.update(
-                        annotated,
-                        {
-                            "status": "ok",
-                            "backend": result.backend,
-                            "source": self.source.raw_source,
-                            "fps": round(self.hud.fps, 2),
-                            "inference_ms": result.inference_ms,
-                            "bird_count": self.hud.bird_count,
-                            "last_frame_timestamp": datetime.now(timezone.utc).isoformat(),
-                        },
-                    )
+                elif self._mjpeg:
+                    self._mjpeg.update(annotated, health)
                 elif self.output_mode == "window":
                     cv2.imshow("coral-birdcam", annotated)
                     if cv2.waitKey(1) & 0xFF == ord("q"):
                         break
-                elif self.output_mode == "youtube" and self._youtube is not None:
+                elif self._youtube:
                     self._youtube.send_frame(annotated)
         except KeyboardInterrupt:
             logger.info("Pipeline interrupted.")
         finally:
+            if self.worker:
+                self.worker.close()
+            if self.weather:
+                self.weather.close()
+            self._heartbeat("stopped")
             self.source.release()
-            if self._mjpeg is not None:
+            if self._mjpeg:
                 self._mjpeg.release()
-            if self._youtube is not None:
+            if self._youtube:
                 self._youtube.release()
             if self.output_mode == "window":
                 cv2.destroyAllWindows()
-
         return frames_processed

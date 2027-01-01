@@ -6,6 +6,7 @@ import os
 
 from dotenv import load_dotenv
 
+from birdcam.classifier import DEFAULT_LABELS, BirdSpeciesClassifier
 from birdcam.detector import BirdDetector
 from birdcam.pipeline import BirdcamPipeline
 from birdcam.sources import VideoSource
@@ -18,7 +19,7 @@ def _resolve_model_path(explicit_model: str | None) -> str | None:
     if explicit_model:
         return explicit_model
     env_model = os.getenv("MODEL_PATH")
-    if env_model and os.path.isfile(env_model):
+    if env_model:
         return env_model
     for candidate in (
         "models/ssd_mobilenet_v2_coco_quant_postprocess_edgetpu.tflite",
@@ -40,18 +41,37 @@ def _resolve_source(explicit_source: str | None) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="coral-birdcam EdgeTPU/CPU vision sensor")
-    parser.add_argument("--source", default=None, help="RTSP URL, YouTube/HTTP URL, file path, webcam index, or 'synthetic'")
+    parser.add_argument(
+        "--source", default=None, help="RTSP URL, YouTube/HTTP URL, file path, webcam index, or 'synthetic'"
+    )
     parser.add_argument(
         "--output",
         choices=["headless", "mjpeg", "window", "youtube"],
         default=os.getenv("OUTPUT_MODE", "headless"),
         help="Output mode",
     )
-    parser.add_argument("--port", type=int, default=int(os.getenv("MJPEG_PORT", "8080")), help="MJPEG HTTP port")
+    parser.add_argument(
+        "--port", type=int, default=int(os.getenv("MJPEG_PORT", "8080")), help="MJPEG HTTP port"
+    )
     parser.add_argument("--model", default=None, help="Path to TFLite model")
-    parser.add_argument("--labels", default=os.getenv("LABELS_PATH", "models/coco_labels.txt"), help="Path to labels file")
+    parser.add_argument(
+        "--labels", default=os.getenv("LABELS_PATH", "models/coco_labels.txt"), help="Path to labels file"
+    )
     parser.add_argument("--device", choices=["auto", "edgetpu", "cpu"], default=os.getenv("DEVICE", "auto"))
-    parser.add_argument("--mock-detector", action="store_true", help="Use synthetic detector for offline testing")
+    parser.add_argument("--host", default=os.getenv("HOST", "127.0.0.1"))
+    parser.add_argument("--city", default=os.getenv("CITY_NAME", "Halle (Saale)"))
+    parser.add_argument("--privacy-threshold", type=float, default=os.getenv("PRIVACY_THRESHOLD", "0.55"))
+    parser.add_argument("--species-device", choices=["auto", "edgetpu", "cpu"], default="auto")
+    parser.add_argument("--species-model")
+    parser.add_argument("--species-labels", default=DEFAULT_LABELS)
+    parser.add_argument("--species-threshold", type=float, default=0.70)
+    parser.add_argument("--no-species", action="store_true")
+    parser.add_argument(
+        "--mock-detector",
+        action="store_true",
+        default=os.getenv("MOCK_DETECTOR", "false").lower() == "true",
+        help="Use synthetic detector for offline testing",
+    )
     parser.add_argument("--max-frames", type=int, default=None, help="Stop after N processed frames")
     parser.add_argument("--confidence", type=float, default=float(os.getenv("CONFIDENCE_THRESHOLD", "0.30")))
     parser.add_argument(
@@ -69,32 +89,35 @@ def main() -> None:
 
     source_uri = _resolve_source(args.source)
     model_path = _resolve_model_path(args.model)
-    use_mock = args.mock_detector or (not model_path or not os.path.isfile(model_path))
-    if use_mock and not args.mock_detector:
-        logger.warning("No TFLite model found at %s; using --mock-detector mode.", model_path)
-
     detector = BirdDetector(
         model_path=model_path,
         confidence_threshold=args.confidence,
         device=args.device,
         labels_path=args.labels,
-        mock=use_mock,
+        mock=args.mock_detector,
     )
+    classifier = None
+    if not args.no_species:
+        classifier = BirdSpeciesClassifier(
+            args.species_model, args.species_labels, args.species_device, detector.delegate, detector.tpu_lock
+        )
     video_source = VideoSource(source_uri)
     pipeline = BirdcamPipeline(
         source=video_source,
         detector=detector,
         output_mode=args.output,
         port=args.port,
-        bird_class_id=int(os.getenv("BIRD_CLASS_ID", "14")),
-        person_class_id=int(os.getenv("PERSON_CLASS_ID", "0")),
+        host=args.host,
+        data_dir=os.getenv("DATA_DIR", "data"),
+        classifier=classifier,
+        species_threshold=args.species_threshold,
+        privacy_threshold=args.privacy_threshold,
         snapshot_threshold=float(os.getenv("SNAPSHOT_THRESHOLD", "0.5")),
         enable_privacy_blur=os.getenv("ENABLE_PRIVACY_BLUR", "false").lower() == "true",
         enable_hud=os.getenv("ENABLE_HUD", "true").lower() == "true",
         enable_audio=os.getenv("ENABLE_AUDIO", "false").lower() == "true",
         youtube_stream_key=os.getenv("YOUTUBE_STREAM_KEY"),
-        weather_api_key=os.getenv("WEATHER_API_KEY"),
-        city_name=os.getenv("CITY_NAME", "Halle (Saale)"),
+        city_name=args.city,
         log_interval_sec=float(os.getenv("LOG_INTERVAL_SEC", "5.0")),
         draw_all_classes=args.draw_all,
     )
