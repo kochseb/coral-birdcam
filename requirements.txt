@@ -1,8 +1,9 @@
-opencv-python
-python-dotenv
+opencv-python-headless
 numpy
+python-dotenv
 requests
-# Note: tflite-runtime is usually enough for the interpreter,
-# but for Edge TPU support, follow the instructions in the README
-# to install the Edge TPU runtime and optionally pycoral.
-tflite-runtime
+yt-dlp
+mcp>=1.2.0
+pytest
+tflite-runtime; sys_platform == 'linux' and python_version < '3.12'
+ai-edge-litert; python_version >= '3.12'

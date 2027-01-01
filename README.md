@@ -1,113 +1,56 @@
-# Bird Observation & Recognition with Google Coral TPU
+# coral-birdcam — Cross-Platform Edge-TPU Vision Sensor & MCP Server
 
-Dieses Projekt ermöglicht die automatische Vogelbeobachtung und -erkennung mittels einer Dahua IP-Kamera (RTSP), einem YOLOv11-Modell und einem Google Coral USB TPU. Das verarbeitete Video wird live an YouTube gestreamt.
+Automatische Vogel- und Objekterkennung für **Windows 11** (Coral M.2 PCIe / USB via `edgetpu.dll`) und **Ubuntu / Linux** (`libedgetpu.so.1`) mit sauberem CPU-Fallback, input-agnostischer Stream-Anbindung (RTSP, YouTube/Twitch/HLS via `yt-dlp`, Dateien, Webcam) und integriertem **FastMCP-Server**.
 
-## Voraussetzungen
+## Architektur
 
-- **OS:** Ubuntu 22.04 LTS
-- **Hardware:**
-  - HP G5 (i5, 16GB RAM) oder vergleichbar
-  - Dahua IP-Kamera (RTSP Stream)
-  - Google Coral USB TPU
-- **Software:**
-  - Python 3.10+
-  - FFmpeg
+- `birdcam/detector.py`: Lädt automatisch `ai_edge_litert` → `tflite_runtime` → `tensorflow.lite`, erkennt `edgetpu.dll` (Windows) bzw. `libedgetpu.so.1` (Linux) mit CPU-Fallback (`--device cpu`) und unterstützt sowohl **4-Tensor-SSD** (Coral MobileNet SSD COCO) als auch **1-Tensor-YOLO** (`[1, C+4, N]` / `[1, N, C+4]` + `NMSBoxes`).
+- `birdcam/sources.py`: Einheitlicher Reader für YouTube/HLS (`yt-dlp`), `rtsp://` (mit Reconnect-Backoff), lokale Videos/Bilder, Webcams (`0`) oder `synthetic`.
+- `birdcam/pipeline.py` & `main.py`: Privacy-Blur (`person`), Live-HUD, Low-Confidence-Snapshots (`snapshots/` für `hermes_refiner.py`) und 4 Output-Modi (`headless`, `mjpeg`, `window`, `youtube`).
+- `mcp_server.py`: FastMCP-Server (`stdio` und `sse`) mit `get_tpu_health`, `detect_image`, `watch_stream` und `get_recent_detections`.
 
-## Installation
+## Setup
 
-### 1. Edge TPU Runtime & Treiber
-
-Um den Coral USB TPU unter Ubuntu 22.04 zu nutzen, müssen der Edge TPU Stack und die Treiber installiert werden:
+### 1. Abhängigkeiten & Modelle (Turn-Key)
 
 ```bash
-# Repo hinzufügen
-echo "deb https://packages.cloud.google.com/apt coral-edgetpu-stable main" | sudo tee /etc/apt/sources.list.d/coral-edgetpu.list
-curl https://packages.cloud.google.com/apt/doc/apt-key.gpg | sudo apt-key add -
-sudo apt-get update
-
-# Laufzeitumgebung installieren (Standard oder Maximum für höhere Performance)
-sudo apt-get install libedgetpu1-std
-# Optional: sudo apt-get install libedgetpu1-max
-
-# Benutzer zur 'plugdev' Gruppe hinzufügen für USB-Zugriff
-sudo usermod -aG plugdev $USER
-```
-
-*Hinweis: Nach der Installation den Rechner ggf. neu starten oder den USB TPU neu einstecken.*
-
-### 2. FFmpeg & Python Abhängigkeiten
-
-```bash
-# FFmpeg installieren
-sudo apt-get update && sudo apt-get install -y ffmpeg
-
-# Virtuelle Umgebung erstellen
-python3 -m venv .venv
-source .venv/bin/activate
-
-# Abhängigkeiten installieren
+python -m venv .venv
+# Linux: source .venv/bin/activate | Windows PowerShell: .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+
+# Offizielle Coral SSD MobileNet v2 Modelle (EdgeTPU + CPU) + Labels laden
+python scripts/download_models.py
 ```
 
-### 3. PyCoral Installation (Optional aber empfohlen)
+### 2. Edge-TPU Treiber
 
-Für die Nutzung des Edge TPU Delegaten ist oft `pycoral` hilfreich. Da dieses Paket oft spezifische Python-Versionen benötigt, kann es manuell installiert werden:
+- **Windows 11 (Coral M.2 PCIe / USB):** Coral PCIe/USB-Treiber + Edge TPU Runtime installieren, sodass `edgetpu.dll` im Systempfad liegt.
+- **Ubuntu / Debian:** `sudo apt-get install libedgetpu1-std` (für `libedgetpu.so.1`).
+
+## Schnellstart (YouTube-Livestream, RTSP & Headless)
 
 ```bash
-# Beispiel für Python 3.10
-pip install --extra-index-url https://google-coral.github.io/py-repo/ pycoral~=2.0
+# Live-YouTube-Stream analysieren & im Browser unter http://localhost:8080 ansehen
+python main.py --source "https://www.youtube.com/watch?v=LIVE_STREAM_ID" --output mjpeg --port 8080
+
+# Headless-Sensor (schreibt data/detections.jsonl + data/latest_annotated.jpg)
+python main.py --output headless --max-frames 50
+
+# RTSP-Kamera nach YouTube RTMP (mit Audio-Muxing über .env: ENABLE_AUDIO=true)
+python main.py --source "rtsp://user:pass@192.168.1.108:554/cam/realmonitor?channel=1&subtype=0" --output youtube
 ```
 
-## Konfiguration
+## MCP-Registrierung (1-Zeiler)
 
-1. Kopiere die `.env.example` zu `.env`:
-   ```bash
-   cp .env.example .env
-   ```
-2. Bearbeite die `.env` und trage deine Kamera-URL, den YouTube Stream Key und den Pfad zum Modell ein.
-
-## Nutzung
-
-Starte das Hauptskript:
-
-```bash
-python main.py
-```
-
-Das Skript führt folgende Schritte aus:
-- Verbindet sich mit dem RTSP-Stream.
-- Lädt das YOLOv11 TFLite-Modell auf den Coral TPU.
-- Erkennt Vögel und zeichnet Bounding Boxes ein.
-- Speichert Snapshots von Vögeln mit niedriger Konfidenz (< 50%) im Ordner `/snapshots`.
-- **Privacy Blur:** Personen (Class-ID 0) werden automatisch verpixelt, um den Datenschutz zu gewährleisten.
-- **Audio-Muxing:** Streamt optional das Audio der Kamera direkt zu YouTube.
-- **Live-HUD:** Zeigt Wetter, Vogel-Statistiken und System-Metriken (FPS/Latenz) direkt im Stream an.
-- **Hermes Agent:** Bereitet gesammelte Snapshots automatisch für das Re-Training vor (YOLO-Annotationen).
-- Streamt das Ergebnis live zu YouTube via FFmpeg.
-
-## Konfiguration (Erweitert)
-
-In der `.env` können folgende neue Flags gesetzt werden:
-- `ENABLE_AUDIO=true`: Aktiviert das Muxen des RTSP-Audios in den YouTube-Stream.
-- `ENABLE_PRIVACY_BLUR=true`: Aktiviert die automatische Verpixelung von Personen.
-- `ENABLE_HUD=true`: Aktiviert das Info-Overlay im Stream.
-- `WEATHER_API_KEY`: Dein OpenWeatherMap API-Key (optional, sonst Mockup).
-- `CITY_NAME`: Deine Stadt für die Wetteranzeige (Standard: Halle (Saale)).
-- `PERSON_CLASS_ID=0`: Die COCO Class-ID für Personen (Standard: 0).
-
-## Nutzung des Hermes Agenten
-
-Hermes hilft dabei, das Modell kontinuierlich zu verbessern. Er scannt den `/snapshots` Ordner und erstellt Annotationsdateien:
-
-```bash
-python hermes_refiner.py
-```
-
-Dieser Befehl kann auch als Cron-Job (z.B. einmal täglich) eingerichtet werden.
-
-## Projektstruktur
-
-- `main.py`: Hauptlogik (Inferenz, Video-Handling, Streaming).
-- `models/`: Verzeichnis für deine TFLite-Modelle (muss erstellt werden).
-- `snapshots/`: Hier werden automatisch Bilder für das Training gesammelt.
-- `.env`: Konfigurationsdatei (nicht im Repo).
+- **Claude Code (`stdio`):**
+  ```bash
+  claude mcp add coral-birdcam -- python /pfad/zu/coral-birdcam/mcp_server.py
+  ```
+- **Gemini CLI / Antigravity (`~/.gemini/settings.json` oder `mcp_config.json`):**
+  ```json
+  {"mcpServers": {"coral-birdcam": {"command": "python", "args": ["/pfad/zu/coral-birdcam/mcp_server.py"]}}}
+  ```
+- **Remote LAN Agenten (`SSE` auf Port `8765`):**
+  ```bash
+  python mcp_server.py --transport sse --host 0.0.0.0 --port 8765
+  ```

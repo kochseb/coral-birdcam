@@ -10,8 +10,12 @@ env/
 # Environment variables
 .env
 
-# Snapshots directory for training data
-snapshots/
+# Models and runtime data
+models/*.tflite
+models/*.txt
+snapshots/*
+!snapshots/.gitkeep
+data/*
 
 # OS files
 .DS_Store
