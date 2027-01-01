@@ -7,14 +7,18 @@ Zweistufige Vogelerkennung für Windows und Linux mit Coral EdgeTPU oder CPU. SS
 Unter Windows 11 die Coral-Treiber und die Edge TPU Runtime installieren, sodass `edgetpu.dll` im Suchpfad liegt. PowerShell im Projektverzeichnis öffnen. Das Beispiel trennt den Kameraprozess in `.venv-tpu` vom MCP-Server in `.venv`.
 
 ```powershell
-py -3.12 -m venv .venv-tpu
-.\.venv-tpu\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv-tpu\Scripts\python.exe scripts\download_models.py
-.\.venv-tpu\Scripts\python.exe main.py --source 0 --output mjpeg --city "Halle (Saale)" --species-device auto
+# Kamera mit dem Windows-Wheel für Python 3.9 und Coral
+py -3.9 -m venv .venv-tpu
+.\.venv-tpu\Scripts\python.exe -m pip install "numpy<2" "opencv-python-headless<4.12" python-dotenv requests
+# Das passende tflite-runtime 2.5.0.post1 Wheel für CPython 3.9 unter Windows separat installieren.
 
-# In einem zweiten PowerShell-Fenster
+# Werkzeuge und yt-dlp
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe scripts\download_models.py
+.\.venv-tpu\Scripts\python.exe main.py --source "https://www.youtube.com/watch?v=x10vL6_47Dw" --output mjpeg --species-device auto
+
+# In einem zweiten PowerShell-Fenster
 $env:DEVICE = "cpu"
 .\.venv\Scripts\python.exe mcp_server.py
 ```
@@ -33,9 +37,12 @@ python main.py --source clip.mp4 --device cpu --species-device cpu
 
 - `--source` akzeptiert Webcam-Index, Bild, Video, RTSP(S), YouTube, Twitch, HLS oder `synthetic`. Lokale Dateien enden am Dateiende. Ohne Quelle startet die synthetische Kamera.
 - `--output mjpeg` liefert die Live-Ansicht unter <http://127.0.0.1:8080/> und den Status unter `/health.json`. Nur diese Ansicht fragt Open-Meteo mit `--city` oder `CITY_NAME` ab. Für LAN/Tailscale explizit `--host 0.0.0.0` setzen. Beide Server haben keine eingebaute Anmeldung. Zugriff per Firewall begrenzen.
+- Im MJPEG-Menü stehen fünf feste Kameras und Ergebnisse der YouTube-Livesuche. Beim Start und über ↻ sucht `yt-dlp` nach weiteren Streams (mindestens 10 Sekunden Abstand). Der Wechsel akzeptiert nur öffentliche YouTube-Watch-URLs. Bei einem Fehler verbindet sich die Kamera wieder mit der bisherigen Quelle. Die Wetteranzeige übernimmt beim Wechsel den Ort der gewählten Kamera und entfällt bei unbekanntem Ort.
+- `YTDLP_BIN` kann direkt auf die ausführbare Datei zeigen. Ohne Vorgabe sucht Birdcam zuerst in der benachbarten `.venv`, dann in der aktiven Umgebung und im Suchpfad. `--verbose-ffmpeg` aktiviert zusätzliche Diagnosen. Eigene Werte für `OPENCV_FFMPEG_CAPTURE_OPTIONS` und `OPENCV_FFMPEG_LOGLEVEL` haben Vorrang.
+- `--tile-mode auto` verarbeitet auf der EdgeTPU ab 960 Pixel Bildbreite zusätzlich zum Gesamtbild abwechselnd zwei diagonal gegenüberliegende Ausschnitte. Mit `2x2` ist das auch auf der CPU möglich, mit `off` bleibt es beim Gesamtbild. Ab `--confidence 0.28` erscheint sofort ein grüner Rahmen, der nach dem letzten Treffer noch 0,65 Sekunden sichtbar bleibt.
 - `--output headless` aktualisiert `data/latest_annotated.jpg`. Für `window` ist OpenCV mit GUI nötig, für `youtube` FFmpeg und `YOUTUBE_STREAM_KEY`. Einstellungen aus `.env.example` bei Bedarf nach `.env` kopieren. Mit `ENABLE_PRIVACY_BLUR=true` werden erkannte Personen ab `--privacy-threshold 0.55` unabhängig von `--confidence` verpixelt.
-- `--species-device auto` nutzt bevorzugt die gemeinsame TPU und wechselt bei Bedarf zur CPU. Alternativ `cpu` oder `edgetpu` wählen. `--species-model` und `--species-labels` überschreiben die Standarddateien. Ab `--species-threshold 0.70` erscheint die Art im Bild. Ohne Artmodell oder mit `--no-species` bleibt die Vogelerkennung aktiv.
-- `data/runtime_status.json` enthält den letzten Betriebsstatus. `data/detections.jsonl` protokolliert Sichtungen ab zwei Frames und spätere Artbestimmungen einmalig (10 MiB plus eine Sicherung). Für unsichere Erkennungen bleiben die letzten 200 JPEGs in `snapshots/` erhalten.
+- `--species-device auto` bevorzugt die CPU, wenn die EdgeTPU bereits die Vogelerkennung ausführt. Bei freier TPU versucht Birdcam zuerst die TPU. `edgetpu` erzwingt den TPU-Versuch mit CPU-Rückfall, `cpu` nutzt ausschließlich die CPU. `--species-model` und `--species-labels` überschreiben die Standarddateien. Ab `--species-threshold 0.65` erscheint die Art im Bild. Ohne Artmodell oder mit `--no-species` bleibt die Vogelerkennung aktiv.
+- `data/runtime_status.json` enthält den letzten Betriebsstatus. `data/detections.jsonl` protokolliert Sichtungen ab zwei Treffern innerhalb einer aktiven Spur (auch mit Lücken) und spätere Artbestimmungen einmalig (10 MiB plus eine Sicherung). Für unsichere Erkennungen bleiben die letzten 200 JPEGs in `snapshots/` erhalten.
 
 ## MCP und Offline-Test
 

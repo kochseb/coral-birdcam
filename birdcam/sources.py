@@ -6,13 +6,18 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from pathlib import Path
 from urllib.parse import urlparse
 
 import cv2
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+_CAPTURE_LOCK = threading.Lock()
+_HTTP_OPTIONS = "http_persistent;0|multiple_requests;0|reconnect;1|reconnect_streamed;1|reconnect_delay_max;5"
 
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff"}
 _YTDLP_HOSTS = ("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "twitch.tv", "www.twitch.tv")
@@ -32,28 +37,71 @@ def is_web_stream_url(source: str) -> bool:
     return parsed.path.lower().endswith(".m3u8")
 
 
-def _find_yt_dlp_binary() -> str | None:
-    candidates = [
-        os.path.join(".venv", "Scripts", "yt-dlp.exe"),
-        os.path.join(".venv", "bin", "yt-dlp"),
-    ]
-    for candidate in candidates:
-        if os.path.isfile(candidate):
-            return candidate
-    return shutil.which("yt-dlp")
+def configure_ffmpeg_logging(source: str, verbose: bool = False) -> None:
+    # Native errors can contain credentials. An explicit setting takes precedence.
+    level = "-8" if redact_source_url(source) != source else "16"
+    configured = os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "32" if verbose else level)
+    if verbose or configured not in ("-8", "16") or "OPENCV_LOG_LEVEL" in os.environ:
+        return
+    api = getattr(getattr(cv2, "utils", None), "logging", cv2)
+    setter = getattr(cv2, "setLogLevel", None) or getattr(api, "setLogLevel", None)
+    if setter:
+        try:
+            setter(getattr(api, "LOG_LEVEL_ERROR", 2))
+        except (cv2.error, TypeError):
+            logger.debug("OpenCV log level unavailable")
+
+
+def _open_network_capture(url: str) -> cv2.VideoCapture:
+    # The FFmpeg backend reads process-wide options during open. Scope our
+    # key;value pairs to HTTP so a subsequent RTSP rollback keeps its defaults.
+    key = "OPENCV_FFMPEG_CAPTURE_OPTIONS"
+    with _CAPTURE_LOCK:
+        temporary = url.lower().startswith(("http://", "https://")) and key not in os.environ
+        if temporary:
+            os.environ[key] = _HTTP_OPTIONS
+        try:
+            return cv2.VideoCapture(
+                url, cv2.CAP_FFMPEG,
+                [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 10000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 10000],
+            )
+        except (AttributeError, TypeError, cv2.error):
+            # Older bindings may lack the timeout properties or params overload.
+            return cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+        finally:
+            if temporary:
+                os.environ.pop(key, None)
+
+
+def resolve_ytdlp_command() -> list[str]:
+    override = os.getenv("YTDLP_BIN")
+    if override:
+        return [override]
+    prefix = Path(sys.prefix)
+    for root in (
+        prefix.parent / ".venv",
+        Path(__file__).resolve().parents[1] / ".venv",
+        prefix,
+    ):
+        for relative in ("Scripts/yt-dlp.exe", "bin/yt-dlp"):
+            candidate = root / relative
+            if candidate.is_file():
+                return [str(candidate)]
+    binary = shutil.which("yt-dlp")
+    return [binary] if binary else [sys.executable, "-m", "yt_dlp"]
 
 
 def resolve_stream_url(source: str) -> str:
     if not is_web_stream_url(source):
         return source
 
-    yt_dlp_bin = _find_yt_dlp_binary()
-    command = [yt_dlp_bin] if yt_dlp_bin else [sys.executable, "-m", "yt_dlp"]
+    command = resolve_ytdlp_command()
     try:
         proc = subprocess.run(
             command + ["-f", "best[height<=720]/best", "-g", "--", source],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=15,
         )
@@ -116,19 +164,9 @@ class VideoSource:
             self._resolved_source = self.raw_source
 
         logger.info("Opening video source: %s", redact_source_url(self.raw_source))
-        # Native FFmpeg diagnostics can include the original credentials.
         if self.live and not self.raw_source.isdigit():
-            os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "-8")
-            self.cap = cv2.VideoCapture(
-                self._resolved_source,
-                cv2.CAP_FFMPEG,
-                [
-                    cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
-                    10000,
-                    cv2.CAP_PROP_READ_TIMEOUT_MSEC,
-                    10000,
-                ],
-            )
+            configure_ffmpeg_logging(self.raw_source)
+            self.cap = _open_network_capture(self._resolved_source)
         else:
             self.cap = cv2.VideoCapture(self._resolved_source)
         if not self.cap.isOpened():

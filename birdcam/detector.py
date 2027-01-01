@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
+import platform
 import threading
 import time
 from collections.abc import Callable
@@ -73,15 +75,22 @@ def _resolve_interpreter_api() -> tuple[Any, Callable[[str], Any] | None]:
     try:
         from ai_edge_litert import interpreter as litert_interp  # type: ignore
 
-        return litert_interp.Interpreter, getattr(litert_interp, "load_delegate", None)
-    except ImportError:
+        def load_litert_delegate(library: str) -> Any:
+            # LiteRT's Delegate finalizer assumes the library was loaded. Check
+            # first so an absent runtime raises just the original loader error.
+            ctypes.pydll.LoadLibrary(library)
+            return litert_interp.load_delegate(library)
+
+        loader = load_litert_delegate if hasattr(litert_interp, "load_delegate") else None
+        return litert_interp.Interpreter, loader
+    except (ImportError, OSError):
         pass
 
     try:
         import tflite_runtime.interpreter as tflite_interp  # type: ignore
 
         return tflite_interp.Interpreter, getattr(tflite_interp, "load_delegate", None)
-    except ImportError:
+    except (ImportError, OSError):
         pass
 
     try:
@@ -96,28 +105,32 @@ def _resolve_interpreter_api() -> tuple[Any, Callable[[str], Any] | None]:
         ) from exc
 
 
+def edgetpu_library() -> str:
+    return {"Windows": "edgetpu.dll", "Darwin": "libedgetpu.1.dylib"}.get(
+        platform.system(), "libedgetpu.so.1"
+    )
+
+
+def _quantization(detail: dict[str, Any]) -> tuple[float, int] | None:
+    params = detail.get("quantization_parameters") or {}
+    scales = params.get("scales")
+    zeros = params.get("zero_points")
+    if scales is not None and len(scales) > 0 and scales[0] > 0:
+        return float(scales[0]), int(zeros[0]) if zeros is not None and len(zeros) > 0 else 0
+    legacy = detail.get("quantization")
+    if legacy is not None and legacy[0] > 0:
+        return float(legacy[0]), int(legacy[1])
+    return None
+
+
 def _dequantize_tensor(tensor: np.ndarray, detail: dict[str, Any] | None) -> np.ndarray:
     arr = np.asarray(tensor)
-    if detail is None or arr.dtype not in (np.uint8, np.int8):
-        return arr.astype(np.float32, copy=False)
-
-    quant = detail.get("quantization")
-    if detail.get("quantization_parameters") or not quant:
-        q_params = detail.get("quantization_parameters") or {}
-        scales = q_params.get("scales")
-        zero_points = q_params.get("zero_points")
-        if scales is not None and len(scales) > 0:
-            scale = float(scales[0])
-            zp = int(zero_points[0]) if zero_points is not None and len(zero_points) > 0 else 0
-            if scale != 0.0:
-                return (arr.astype(np.float32) - zp) * scale
-        if not quant:
-            return arr.astype(np.float32)
-
-    scale, zero_point = float(quant[0]), int(quant[1])
-    if scale == 0.0:
-        return arr.astype(np.float32)
-    return (arr.astype(np.float32) - zero_point) * scale
+    quant = _quantization(detail) if detail and arr.dtype in (np.uint8, np.int8) else None
+    values = arr.astype(np.float32, copy=False)
+    if quant:
+        scale, zero_point = quant
+        return (values - zero_point) * scale
+    return values
 
 
 def _clamp_box(
@@ -162,6 +175,7 @@ def parse_ssd_outputs(
         bbox = _clamp_box(xmin * frame_w, ymin * frame_h, xmax * frame_w, ymax * frame_h, frame_w, frame_h)
         if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
             continue
+        # Coral SSD postprocess removes the background offset (person=0, bird=15).
         class_id = round(float(classes[i]))
         detections.append(
             Detection(
@@ -262,7 +276,7 @@ class BirdDetector:
     def __init__(
         self,
         model_path: str | None = None,
-        confidence_threshold: float = 0.30,
+        confidence_threshold: float = 0.28,
         device: str = "auto",
         labels_path: str | None = None,
         mock: bool = False,
@@ -303,15 +317,17 @@ class BirdDetector:
 
         # Platform-specific Coral EdgeTPU shared library resolution
         if self.device != "cpu" and load_delegate is not None:
-            delegate_name = "edgetpu.dll" if os.name == "nt" else "libedgetpu.so.1"
-            backend_name = "coral_edgetpu_win" if os.name == "nt" else "coral_edgetpu_linux"
+            backend_name = "coral_edgetpu_" + {"Windows": "win", "Darwin": "mac"}.get(
+                platform.system(), "linux"
+            )
             try:
-                delegate = load_delegate(delegate_name)
-                self.interpreter = InterpreterCls(
-                    model_path=self.model_path,
-                    experimental_delegates=[delegate],
-                )
-                self.interpreter.allocate_tensors()
+                delegate = load_delegate(edgetpu_library())
+                with self.tpu_lock:
+                    self.interpreter = InterpreterCls(
+                        model_path=self.model_path,
+                        experimental_delegates=[delegate],
+                    )
+                    self.interpreter.allocate_tensors()
                 self.delegate = delegate
                 self.backend = backend_name
             except (OSError, RuntimeError, ValueError, TypeError, AttributeError):

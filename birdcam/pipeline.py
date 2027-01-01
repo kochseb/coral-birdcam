@@ -16,11 +16,37 @@ import numpy as np
 
 from .classifier import BirdSpeciesClassifier
 from .detector import BirdDetector, Detection, DetectionResult
+from .discovery import Stream, StreamRegistry
 from .sources import VideoSource, redact_source_url
-from .tracking import SpeciesWorker, Track, Tracker
+from .tracking import SpeciesWorker, Track, Tracker, _compute_iou
 from .weather import Weather
 
 logger = logging.getLogger(__name__)
+
+
+def detect_tiled(detector: BirdDetector, frame: np.ndarray, frame_index: int) -> DetectionResult:
+    """Full frame plus alternating diagonals of a 2x2 grid with 20% overlap."""
+    full = detector.detect(frame)
+    detections = list(full.detections)
+    latency = full.inference_ms
+    h, w = frame.shape[:2]
+    tw, th = round(0.6 * w), round(0.6 * h)
+    left, right = (0, w - tw) if frame_index % 2 == 0 else (w - tw, 0)
+    for x, y in ((left, 0), (right, h - th)):
+        result = detector.detect(frame[y : y + th, x : x + tw])
+        latency += result.inference_ms
+        for det in result.detections:
+            x1, y1, x2, y2 = det.bbox_xyxy
+            box = (x1 + x, y1 + y, x2 + x, y2 + y)
+            detections.append(Detection(det.class_id, det.label, det.confidence, box))
+
+    kept: list[Detection] = []
+    for det in sorted(detections, key=lambda d: d.confidence, reverse=True):
+        if not any(
+            d.class_id == det.class_id and _compute_iou(d.bbox_xyxy, det.bbox_xyxy) > 0.45 for d in kept
+        ):
+            kept.append(det)
+    return DetectionResult(kept, round(latency, 3), full.backend)
 
 
 def _draw_detection_box(frame: np.ndarray, det: Detection) -> None:
@@ -172,7 +198,7 @@ class YouTubeStreamer:
 
 
 class MJPEGServer:
-    def __init__(self, host: str = "127.0.0.1", port: int = 8080) -> None:
+    def __init__(self, streams: StreamRegistry, host: str = "127.0.0.1", port: int = 8080) -> None:
         self.host = host
         self.port = port
         self._cond = threading.Condition()
@@ -195,6 +221,39 @@ class MJPEGServer:
                 except (BrokenPipeError, ConnectionResetError, TimeoutError):
                     pass
 
+            def _json(self, data: dict, status: int = 200) -> None:
+                payload = json.dumps(data).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self) -> None:
+                if self.path == "/api/streams/refresh":
+                    accepted = streams.refresh()
+                    self._json(streams.state(), 200 if accepted else 429)
+                    return
+                if self.path != "/api/source":
+                    self.send_error(404)
+                    return
+                if self.headers.get_content_type() != "application/json":
+                    self._json({"error": "Expected JSON"}, 415)
+                    return
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < size <= 2048:
+                        raise ValueError
+                    body = json.loads(self.rfile.read(size))
+                    if not isinstance(body, dict):
+                        raise TypeError
+                    accepted = streams.request_switch(body.get("url"), body.get("city", ""))
+                except (ValueError, TypeError, RecursionError):
+                    self._json({"error": "Invalid YouTube source or city"}, 400)
+                    return
+                self._json(streams.state(), 202 if accepted else 409)
+
             def do_GET(self) -> None:
                 if self.path == "/":
                     html = Path(__file__).with_name("live.html").read_bytes()
@@ -203,15 +262,13 @@ class MJPEGServer:
                     self.send_header("Content-Length", str(len(html)))
                     self.end_headers()
                     self.wfile.write(html)
+                elif self.path == "/api/streams":
+                    self._json(streams.state())
                 elif self.path == "/health.json":
                     with parent._cond:
-                        payload = json.dumps(parent._health).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(payload)
-                elif self.path == "/stream.mjpg":
+                        health = parent._health
+                    self._json(health)
+                elif self.path.partition("?")[0] == "/stream.mjpg":
                     self.send_response(200)
                     self.send_header("Age", "0")
                     self.send_header("Cache-Control", "no-cache, private")
@@ -249,11 +306,14 @@ class MJPEGServer:
         self._server = ThreadingHTTPServer((self.host, self.port), Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
+        streams.refresh(background=True)
         logger.info("MJPEG server listening on http://%s:%d", self.host, self.port)
 
     def update_health(self, health):
         with self._cond:
             self._health = dict(health)
+            if health["status"] == "switching":
+                self._latest_jpeg = None
 
     def update(self, frame: np.ndarray, health: dict[str, Any]) -> None:
         ok, encoded = cv2.imencode(".jpg", frame)
@@ -296,7 +356,7 @@ class BirdcamPipeline:
         enable_hud: bool = True,
         enable_audio: bool = False,
         youtube_stream_key: str | None = None,
-        city_name: str = "Halle (Saale)",
+        city_name: str | None = None,
         data_dir: str = "data",
         snapshots_dir: str = "snapshots",
         log_interval_sec: float = 5.0,
@@ -305,8 +365,9 @@ class BirdcamPipeline:
         host: str = "127.0.0.1",
         privacy_threshold: float = 0.55,
         classifier: BirdSpeciesClassifier | None = None,
-        species_threshold: float = 0.70,
+        species_threshold: float = 0.65,
         max_snapshots: int = 200,
+        tile_mode: str = "auto",
     ) -> None:
         self.source = source
         self.detector = detector
@@ -330,7 +391,10 @@ class BirdcamPipeline:
         self.worker = SpeciesWorker(classifier) if classifier and classifier.enabled else None
         self.tracker = Tracker(box_hold_sec)
         self.hud = HUDManager(detector.backend)
-        self.weather = Weather(city_name) if output_mode == "mjpeg" else None
+        self.tile_mode = tile_mode
+        self._frame_index = 0
+        self.streams = StreamRegistry(source.raw_source, city_name) if output_mode == "mjpeg" else None
+        self.weather: Weather | None = None
         self._last_status = -float("inf")
         self._last_state = None
         self.status_path = Path(data_dir) / "runtime_status.json"
@@ -347,8 +411,8 @@ class BirdcamPipeline:
 
     def _init_output(self, width: int, height: int, fps: int) -> None:
         if self.output_mode == "mjpeg":
-            self._mjpeg = MJPEGServer(host=self.host, port=self.port)
-            self.weather.thread.start()
+            self._mjpeg = MJPEGServer(self.streams, host=self.host, port=self.port)
+            self._set_weather(self.streams.state()["city"])
         elif self.output_mode == "youtube":
             if not self.youtube_stream_key:
                 raise ValueError("YOUTUBE_STREAM_KEY is required for youtube output mode.")
@@ -361,6 +425,40 @@ class BirdcamPipeline:
                 enable_audio=self.enable_audio,
                 camera_url=self.source.raw_source,
             )
+
+    def _set_weather(self, city: str) -> None:
+        if self.weather:
+            self.weather.close()
+        self.weather = Weather(city) if city else None
+        if self.weather:
+            self.weather.thread.start()
+
+    def _switch_source(self, stream: Stream) -> np.ndarray | None:
+        """Only called on the capture thread. Keep the first decoded frame."""
+        if self._mjpeg:
+            self._mjpeg.update_health(self._heartbeat("switching"))
+        # release() leaves the original VideoSource able to reconnect on its
+        # next get_frame(), including a fresh yt-dlp resolution on rollback.
+        self.source.release()
+        self.tracker.tracks.clear()  # Keep IDs monotonic to discard late worker votes.
+        self._frame_index = 0
+        candidate = None
+        try:
+            candidate = VideoSource(stream.url)
+            frame = candidate.get_frame()
+            if frame is None:
+                raise RuntimeError("No decodable frame")
+        except (OSError, RuntimeError, ValueError, cv2.error):
+            if candidate is not None:
+                candidate.release()
+            logger.warning("Cannot switch to %s, restoring previous source", stream.url)
+            self.streams.complete(None)
+            return None
+        self.source = candidate
+        self.safe_source = stream.url
+        self._set_weather(stream.city)
+        self.streams.complete(stream)
+        return frame
 
     def _health(self, status: str) -> dict[str, Any]:
         return {
@@ -424,7 +522,13 @@ class BirdcamPipeline:
         return det.label.strip().lower() == "bird"
 
     def process_frame(self, frame: np.ndarray) -> tuple[np.ndarray, DetectionResult]:
-        result = self.detector.detect(frame)
+        tiled = self.tile_mode == "2x2" or (
+            self.tile_mode == "auto" and frame.shape[1] >= 960 and "edgetpu" in self.detector.backend
+        )
+        result = (
+            detect_tiled(self.detector, frame, self._frame_index) if tiled else self.detector.detect(frame)
+        )
+        self._frame_index += 1
         self.hud.tpu_latency = result.inference_ms
         now = time.monotonic()
         birds = [
@@ -469,7 +573,8 @@ class BirdcamPipeline:
             self._prune_snapshots()
             last_time = time.monotonic()
             while max_frames is None or frames_processed < max_frames:
-                frame = self.source.get_frame()
+                pending = self.streams.pending if self.streams else None
+                frame = self._switch_source(pending) if pending else self.source.get_frame()
                 if frame is None:
                     if self.source.eof:
                         break

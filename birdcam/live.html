@@ -3,24 +3,111 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Coral Birdcam</title>
 <style>
+:root{color-scheme:dark}
 body{background:#101615;color:#e5efeb;font:16px system-ui;margin:auto;max-width:1100px;padding:4vw}
-header,footer{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap}
-h1{font-size:1.45rem;margin:0}output{color:#86e5b3}img{width:100%;border-radius:12px;background:#080b09;margin:1.4rem 0}
-footer{color:#bdd0c9}small{overflow-wrap:anywhere;display:block;margin-top:1rem;color:#97aaa3}
+header,footer,.controls{display:flex;align-items:center;gap:.8rem}
+header,footer{justify-content:space-between;flex-wrap:wrap}
+h1{font-size:1.45rem;margin:0}output{color:#86e5b3}
+img{display:block;width:100%;min-height:120px;border-radius:12px;background:#080b09;margin:1.4rem 0}
+footer{color:#bdd0c9}.controls{margin-top:1rem;gap:.5rem}
+select,button,a{box-sizing:border-box;height:42px;border:1px solid #3b524b;border-radius:8px;
+  background:#1b2926;color:#e5efeb;cursor:pointer;font:inherit}
+select{max-width:32rem;min-width:0;padding:0 .7rem;text-overflow:ellipsis}
+button,a{flex:none;width:42px;text-align:center;line-height:38px;font-size:1.3rem;
+  color:#86e5b3;text-decoration:none;padding:0}
+:is(button,a,select):hover{border-color:#86e5b3}
+:disabled{opacity:.6;cursor:wait}small{display:block;margin-top:.6rem;color:#bdd0c9}
 </style></head>
 <body><header><h1>Coral Birdcam</h1><output id="status">Connecting…</output></header>
-<img src="/stream.mjpg" alt="Live camera feed">
+<img id="feed" src="/stream.mjpg" alt="Live camera feed">
 <footer><span id="weather"></span><span id="backend"></span></footer>
-<small id="source"></small>
+<div class="controls">
+  <select id="source" aria-label="Live bird stream" disabled><option>Loading streams…</option></select>
+  <button id="reload" title="Reload live bird streams" aria-label="Reload live bird streams" disabled>↻</button>
+  <a id="open" title="Open on YouTube" aria-label="Open on YouTube" target="_blank" rel="noopener noreferrer" hidden>
+    <svg width="20" height="20" viewBox="0 0 20 20" style="vertical-align:middle" aria-hidden="true">
+      <path d="M4 16L16 4M5 4H16V15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+  </a>
+</div>
+<small id="notice" role="status"></small>
 <script>
-async function refresh(){
-  try {
-    const response=await fetch('/health.json',{cache:'no-store',signal:AbortSignal.timeout(5000)});
-    const state=await response.json();
-    for(const key of ['status','weather','source','backend'])
-      document.getElementById(key).textContent=state[key] || '';
-  } catch { document.getElementById('status').textContent='Offline'; }
-  setTimeout(refresh,2000);
+const byId = id => document.getElementById(id);
+const select = byId('source'), reload = byId('reload'), link = byId('open'), feed = byId('feed');
+const youtube = /^https:\/\/(www\.)?youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}$/;
+let current, listKey, switching = false, generation = 0, timer, reconnectTimer;
+function reconnect(){
+  clearTimeout(reconnectTimer);
+  feed.src = '/stream.mjpg?t=' + Date.now();
 }
+feed.onerror = () => { reconnectTimer = setTimeout(reconnect, 2000); };
+
+function render(state){
+  const key = JSON.stringify(state.streams);
+  if(listKey !== key){
+    listKey = key;
+    select.replaceChildren();
+    for(const s of state.streams){
+      const label = (youtube.test(s.url) ? '🔴 ' : '') + s.title + (s.channel ? ' — ' + s.channel : '');
+      const option = new Option(label, s.url);
+      option.dataset.city = s.city;
+      select.add(option);
+    }
+    select.add(new Option('↻ Reload live bird streams…', 'reload'));
+  }
+  if(!state.switching) select.value = state.source;
+  link.hidden = !youtube.test(state.source);
+  if(!link.hidden) link.href = state.source;
+  if(!state.switching && (switching || (current && current !== state.source))) reconnect();
+  current = state.source;
+  switching = state.switching;
+  select.disabled = switching;
+  reload.disabled = switching || state.discovering;
+  byId('notice').textContent = state.error || (state.discovering ? 'Finding live streams…' : '');
+}
+
+async function refresh(action, body){
+  clearTimeout(timer);
+  const request = ++generation;
+  if(action){
+    select.disabled = reload.disabled = true;
+    switching = action === 'source';
+    byId('notice').textContent = switching ? 'Switching camera…' : 'Finding live streams…';
+  }
+  try {
+    const options = {cache:'no-store', signal:AbortSignal.timeout(action ? 16000 : 5000)};
+    if(action){
+      options.method = 'POST';
+      options.headers = {'Content-Type':'application/json'};
+      options.body = JSON.stringify(body || {});
+    }
+    const response = await fetch('/api/' + (action || 'streams'), options);
+    const state = await response.json();
+    if(request !== generation) return;
+    if(!state.streams) throw Error();
+    render(state);
+    if(response.status === 429) byId('notice').textContent = 'Please wait 10 seconds between searches.';
+    const health = await (await fetch('/health.json', {cache:'no-store', signal:AbortSignal.timeout(5000)})).json();
+    if(request !== generation) return;
+    byId('status').textContent = switching ? 'Switching camera…' : health.status;
+    byId('weather').textContent = !switching && health.source === current ? health.weather || '' : '';
+    byId('backend').textContent = health.backend || '';
+  } catch {
+    if(request === generation) byId('status').textContent = 'Reconnecting…';
+  } finally {
+    if(request === generation){
+      timer = setTimeout(refresh, switching ? 500 : 2000);
+    }
+  }
+}
+reload.onclick = () => refresh('streams/refresh');
+select.onchange = () => {
+  if(select.value === 'reload'){
+    select.value = current;
+    reload.click();
+  } else {
+    refresh('source', {url:select.value, city:select.selectedOptions[0].dataset.city});
+  }
+};
 refresh();
 </script></body></html>

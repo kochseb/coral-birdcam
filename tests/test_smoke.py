@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import io
 import json
+import logging
 import os
 import sys
 import threading
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -14,24 +17,40 @@ import cv2
 import numpy as np
 
 import mcp_server
-from birdcam.classifier import BirdSpeciesClassifier, crop_bird, load_species_labels
+from birdcam.classifier import (
+    DEFAULT_LABELS,
+    DEFAULT_MODEL,
+    BirdSpeciesClassifier,
+    crop_bird,
+    load_species_labels,
+)
 from birdcam.detector import (
     BirdDetector,
     Detection,
     DetectionResult,
+    _resolve_interpreter_api,
+    edgetpu_library,
     load_labels,
     parse_ssd_outputs,
     parse_yolo_output,
 )
+from birdcam.discovery import (
+    PRESETS,
+    SEARCH_URL,
+    WATCH_URL,
+    StreamRegistry,
+    discover_streams,
+)
 from birdcam.mcp_inputs import open_stream
-from birdcam.pipeline import BirdcamPipeline, apply_privacy_blur
-from birdcam.sources import VideoSource, redact_source_url
+from birdcam.pipeline import BirdcamPipeline, MJPEGServer, apply_privacy_blur
+from birdcam.sources import VideoSource, redact_source_url, resolve_ytdlp_command
 from birdcam.weather import Weather, wmo_label
+from main import build_parser
 
 
 def test_parse_ssd_outputs() -> None:
     boxes = np.array([[[0.1, 0.2, 0.5, 0.6], [0.0, 0.0, 0.2, 0.2]]], dtype=np.float32)
-    classes = np.array([[14.0, 0.0]], dtype=np.float32)
+    classes = np.array([[15.0, 0.0]], dtype=np.float32)
     scores = np.array([[0.85, 0.30]], dtype=np.float32)
     count = np.array([2.0], dtype=np.float32)
 
@@ -40,10 +59,10 @@ def test_parse_ssd_outputs() -> None:
         frame_w=640,
         frame_h=480,
         confidence_threshold=0.5,
-        labels={0: "person", 14: "bird"},
+        labels=load_labels(None, "ssd"),
     )
     assert len(dets) == 1
-    assert dets[0].class_id == 14
+    assert dets[0].class_id == 15
     assert dets[0].label == "bird"
     assert dets[0].bbox_xyxy == (128, 48, 384, 240)
 
@@ -266,7 +285,7 @@ def test_privacy_threshold_and_canonical_labels(tmp_path):
 
 
 @pytest.mark.parametrize("dtype,zp", [(np.uint8, 0), (np.int8, -128)])
-def test_species_contract(tmp_path, monkeypatch, dtype, zp):
+def test_species_contract(tmp_path, monkeypatch, dtype, zp, caplog):
     labels = tmp_path / "labels"
     labels.write_text("0  background\n1  Parus major (Great Tit)\n")
     assert load_species_labels(labels) == {1: "Great Tit"}
@@ -289,26 +308,28 @@ def test_species_contract(tmp_path, monkeypatch, dtype, zp):
     scores[0, 1] = zp + 224
     engine.get_tensor.return_value = scores
     locks = []
+    engine.allocate_tensors.side_effect = lambda: locks.append(lock.locked())
     engine.invoke.side_effect = lambda: locks.append(lock.locked())
     factory = Mock(return_value=engine)
     monkeypatch.setattr("birdcam.classifier._resolve_interpreter_api", lambda: (factory, None))
-    classifier = BirdSpeciesClassifier(str(cpu), str(labels), delegate=delegate, tpu_lock=lock)
+    classifier = BirdSpeciesClassifier(str(cpu), str(labels), "edgetpu", delegate, lock)
     factory.assert_called_once_with(model_path=str(tpu), experimental_delegates=[delegate])
     frame = np.full((100, 120, 3), (10, 30, 50), np.uint8)
     assert crop_bird(frame, (0, 0, 47, 80)) is None
     crop = crop_bird(frame, (0, 0, 100, 60))
     assert crop.shape == (69, 115, 3)
     assert classifier.classify_crop(crop) == ("Great Tit", 0.875)
-    assert locks == [True]
+    assert locks == [True, True]
     pixels = engine.set_tensor.call_args.args[1]
     assert pixels.shape == (1, 224, 224, 3)
     assert tuple(pixels[0, 0, 0]) == (128, 128, 128)
     assert tuple(pixels[0, 112, 112]) == (50, 30, 10)
     failed = Mock()
-    failed.allocate_tensors.side_effect = RuntimeError
+    failed.allocate_tensors.side_effect = RuntimeError("delegate busy")
     factory.side_effect = [failed, engine]
-    fallback = BirdSpeciesClassifier(str(cpu), str(labels), delegate=delegate, tpu_lock=lock)
+    fallback = BirdSpeciesClassifier(str(cpu), str(labels), "edgetpu", delegate, lock)
     assert fallback.enabled and fallback.delegate is None
+    assert f"backend=edgetpu model={tpu}: delegate busy" in caplog.text
     factory.assert_called_with(model_path=str(cpu))
 
 
@@ -481,3 +502,357 @@ def test_reconnect_and_refresh(monkeypatch, caplog):
         assert source.get_frame() is None and not source.eof
     assert [c.args[0] for c in sleep.call_args_list] == [1, 2, 2]
     assert "secret" not in caplog.text
+
+
+def test_ffmpeg_options_and_overrides(monkeypatch):
+    options = "OPENCV_FFMPEG_CAPTURE_OPTIONS"
+    level = "OPENCV_FFMPEG_LOGLEVEL"
+    for name in (options, level, "OPENCV_LOG_LEVEL"):
+        monkeypatch.delenv(name, raising=False)
+    setter = Mock()
+    monkeypatch.setattr(cv2, "setLogLevel", setter, raising=False)
+    opened = []
+
+    def capture(url, backend, *args):
+        opened.append((backend, os.environ[options], os.environ[level]))
+        if args:
+            raise TypeError("old OpenCV")
+        return Mock()
+
+    monkeypatch.setattr(cv2, "VideoCapture", capture)
+    VideoSource("https://example.org/camera").release()
+    assert opened[-1][0] == cv2.CAP_FFMPEG and opened[-1][2] == "16"
+    parsed = dict(pair.split(";") for pair in opened[-1][1].split("|"))
+    assert parsed["http_persistent"] == "0" and parsed["reconnect"] == "1"
+    assert setter.called and options not in os.environ
+    monkeypatch.setenv(options, "timeout;123")
+    monkeypatch.setenv(level, "48")
+    VideoSource("https://example.org/custom").release()
+    assert opened[-1][1:] == ("timeout;123", "48")
+
+
+def test_ytdlp_dual_venv(tmp_path, monkeypatch):
+    monkeypatch.delenv("YTDLP_BIN", raising=False)
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / ".venv-tpu"))
+    monkeypatch.setattr("birdcam.sources.__file__", str(tmp_path / "birdcam" / "sources.py"))
+    which = Mock(return_value="system-yt-dlp")
+    monkeypatch.setattr("birdcam.sources.shutil.which", which)
+    assert resolve_ytdlp_command() == ["system-yt-dlp"]
+    which.return_value = None
+    assert resolve_ytdlp_command() == [sys.executable, "-m", "yt_dlp"]
+    for path in (
+        tmp_path / ".venv-tpu/bin/yt-dlp",
+        tmp_path / ".venv/Scripts/yt-dlp.exe",
+    ):
+        path.parent.mkdir(parents=True)
+        path.touch()
+        assert resolve_ytdlp_command() == [str(path)]
+    monkeypatch.setenv("YTDLP_BIN", "my tools/yt-dlp.exe")
+    assert resolve_ytdlp_command() == ["my tools/yt-dlp.exe"]
+
+
+@pytest.mark.parametrize(
+    "system,lib",
+    [
+        ("Windows", "edgetpu.dll"),
+        ("Darwin", "libedgetpu.1.dylib"),
+        ("Linux", "libedgetpu.so.1"),
+    ],
+)
+def test_delegate_library(monkeypatch, system, lib):
+    monkeypatch.setattr("platform.system", lambda: system)
+    assert edgetpu_library() == lib
+
+
+def test_legacy_interpreter_api(monkeypatch):
+    from types import ModuleType
+
+    package = ModuleType("tflite_runtime")
+    interpreter = ModuleType("tflite_runtime.interpreter")
+    interpreter.Interpreter = Mock()
+    interpreter.load_delegate = Mock()
+    package.interpreter = interpreter
+    monkeypatch.setitem(sys.modules, "ai_edge_litert", None)
+    monkeypatch.setitem(sys.modules, "tflite_runtime", package)
+    monkeypatch.setitem(sys.modules, "tflite_runtime.interpreter", interpreter)
+    assert _resolve_interpreter_api() == (interpreter.Interpreter, interpreter.load_delegate)
+
+
+def test_species_auto_cpu_legacy_quantization(tmp_path, monkeypatch, caplog):
+    labels = tmp_path / "labels"
+    labels.write_text("".join(f"Bird {i}\n" for i in range(964)) + "background\n")
+    model = tmp_path / "birds.tflite"
+    model.touch()
+    (tmp_path / "birds_edgetpu.tflite").touch()
+    engine = Mock()
+    engine.get_input_details.return_value = [{"index": 0, "dtype": np.uint8, "quantization": (1 / 64, 128)}]
+    engine.get_output_details.return_value = [
+        {
+            "index": 1,
+            "shape": [1, 965],
+            "quantization": (1 / 256, 2),
+            "quantization_parameters": {
+                "scales": np.array([]),
+                "zero_points": np.array([]),
+            },
+        }
+    ]
+    scores = np.zeros((1, 965), dtype=np.uint8)
+    scores[0, 963] = 226
+    engine.get_tensor.return_value = scores
+    factory = Mock(return_value=engine)
+    monkeypatch.setattr("birdcam.classifier._resolve_interpreter_api", lambda: (factory, None))
+    lock = threading.Lock()
+    with caplog.at_level(logging.INFO):
+        classifier = BirdSpeciesClassifier(str(model), str(labels), "auto", object(), lock)
+    assert f"backend=cpu model={model}" in caplog.text
+    factory.assert_called_once_with(model_path=str(model))
+    assert classifier.delegate is None and len(classifier.labels) == 964
+    crop = np.full((64, 64, 3), 64, np.uint8)
+    assert classifier.classify_crop(crop) == ("Bird 963", 0.875)
+    assert np.all(engine.set_tensor.call_args.args[1] == 96)
+    scores[0, 964] = 255
+    assert classifier.classify_crop(crop) is None
+
+
+def test_real_species_cpu_if_installed():
+    if not all(Path(p).is_file() for p in (DEFAULT_MODEL, DEFAULT_LABELS)):
+        pytest.skip("Optional inat_bird model files missing")
+    try:
+        _resolve_interpreter_api()
+    except ImportError:
+        pytest.skip("Optional TFLite runtime missing")
+    classifier = BirdSpeciesClassifier(device="cpu")
+    assert classifier.enabled and classifier.backend == "cpu"
+    assert len(classifier.labels) == 964 and tuple(classifier.output["shape"]) == (
+        1,
+        965,
+    )
+    crop = np.random.default_rng(42).integers(0, 256, (128, 128, 3), dtype=np.uint8)
+    result = classifier.classify_crop(crop)
+    output = classifier.interpreter.get_tensor(classifier.output["index"]).ravel()
+    idx = int(output.argmax())
+    assert output.max() > 0
+    if idx in classifier.labels:
+        assert result == (classifier.labels[idx], float(output[idx]) / 256)
+    else:
+        assert result is None
+
+
+def test_rotating_tiles_and_classwise_nms(tmp_path):
+    detector = BirdDetector(mock=True)
+    detector.backend = "coral_edgetpu_win"
+    frame = np.zeros((500, 1000, 3), np.uint8)
+    frame[0, 400] = 1
+    frame[200, 0] = 2
+    frame[200, 400] = 3
+    calls = []
+
+    def detect(image):
+        calls.append((image.shape[:2], int(image[0, 0, 0])))
+        if image.shape == frame.shape:
+            dets = [Detection(15, "bird", 0.50, (420, 220, 480, 280))]
+        elif image[0, 0, 0] == 3:
+            dets = [Detection(i, name, 0.9, (21, 21, 81, 81)) for i, name in [(15, "bird"), (0, "person")]]
+        else:
+            dets = [Detection(15, "bird", 0.60, (10, 10, 70, 70))]
+        return DetectionResult(dets, 6.7, detector.backend)
+
+    detector.detect = detect
+    pipeline = pipeline_for(tmp_path, detector, enable_privacy_blur=True)
+    _, even = pipeline.process_frame(frame)
+    _, odd = pipeline.process_frame(frame)
+    assert calls == [
+        ((500, 1000), 0),
+        ((300, 600), 0),
+        ((300, 600), 3),
+        ((500, 1000), 0),
+        ((300, 600), 1),
+        ((300, 600), 2),
+    ]
+    assert even.inference_ms == 20.1
+    assert [(d.class_id, d.bbox_xyxy) for d in even.detections] == [
+        (15, (421, 221, 481, 281)),
+        (0, (421, 221, 481, 281)),
+        (15, (10, 10, 70, 70)),
+    ]
+    assert [d.bbox_xyxy for d in odd.detections[:2]] == [
+        (410, 10, 470, 70),
+        (10, 210, 70, 270),
+    ]
+
+
+@pytest.mark.parametrize(
+    "mode,backend,width,count",
+    [
+        ("auto", "cpu_tflite", 1280, 1),
+        ("auto", "mock", 1280, 1),
+        ("auto", "coral_edgetpu_win", 959, 1),
+        ("auto", "coral_edgetpu_linux", 960, 3),
+        ("off", "coral_edgetpu_win", 1280, 1),
+        ("2x2", "mock", 640, 3),
+    ],
+)
+def test_tile_policy(tmp_path, mode, backend, width, count):
+    detector = BirdDetector(mock=True)
+    detector.backend = backend
+    detector.detect = Mock(return_value=DetectionResult([], 1, backend))
+    pipeline_for(tmp_path, detector, tile_mode=mode).process_frame(np.zeros((64, width, 3), np.uint8))
+    assert detector.detect.call_count == count
+
+
+def test_low_threshold_nonconsecutive_sighting(tmp_path, monkeypatch):
+    monkeypatch.delenv("CONFIDENCE_THRESHOLD", raising=False)
+    assert build_parser().parse_args([]).confidence == 0.28
+    args = build_parser().parse_args(["--confidence", "0.22"])
+    detector = BirdDetector(mock=True, confidence_threshold=args.confidence)
+    pipeline = pipeline_for(tmp_path, detector, enable_privacy_blur=True, max_snapshots=0)
+    frame = np.zeros((200, 200, 3), np.uint8)
+    birds = parse_ssd_outputs(
+        [
+            np.array([[[0.25, 0.25, 0.75, 0.75]] * 3]),
+            np.array([[14, 15, 15]]),
+            np.array([[0.8, 0.23, 0.21]]),
+            np.array([3]),
+        ],
+        200,
+        200,
+        args.confidence,
+        load_labels("models/coco_labels.txt", "ssd"),
+    )
+    assert [d.label for d in birds] == ["bench", "bird"]
+    detector.detect = Mock(side_effect=[DetectionResult(d, 1, "mock") for d in (birds, [], birds, birds, [])])
+    now = [0.0]
+    monkeypatch.setattr("birdcam.pipeline.time.monotonic", lambda: now[0])
+    for t, count in [(0, 0), (0.32, 0), (0.6, 1), (0.7, 1), (1.36, 1)]:
+        now[0] = t
+        out, _ = pipeline.process_frame(frame)
+        assert tuple(out[50, 80]) == ((0, 255, 0) if t < 1.36 else (0, 0, 0))
+        assert pipeline.hud.bird_count == count
+    assert json.loads((tmp_path / "detections.jsonl").read_text())["event"] == "sighting"
+
+
+def test_discovery_validates_live_results_and_preserves_presets(monkeypatch):
+    entries = [
+        {"id": "x10vL6_47Dw", "title": "Bird duplicate"},
+        {"id": "0a_bc-DEFG1", "title": "Live hummingbirds", "channel": "Bird Lab"},
+        {"id": "0a_bc-DEFG1", "title": "Wildlife duplicate"},
+        {"id": "0123456789!", "title": "Bad bird ID"},
+        {"id": "01234567890", "title": "Traffic"},
+        {"id": "01234567891", "title": "Birds", "live_status": "was_live"},
+        {"id": "01234567892", "title": "Feeder", "is_live": False},
+        None,
+    ]
+    run = Mock(return_value=Mock(stdout=json.dumps({"entries": entries})))
+    monkeypatch.setattr("birdcam.discovery.subprocess.run", run)
+    monkeypatch.setenv("YTDLP_BIN", "my-tools/yt-dlp")
+    result = discover_streams()
+    assert result[:5] == list(PRESETS) and len(result) == 6
+    assert result[-1].url == WATCH_URL + "0a_bc-DEFG1" and result[-1].channel == "Bird Lab"
+    assert run.call_args.args[0] == [
+        "my-tools/yt-dlp",
+        "--flat-playlist",
+        "--dump-single-json",
+        "--no-warnings",
+        "--",
+        SEARCH_URL,
+    ]
+    assert run.call_args.kwargs["timeout"] == 12
+
+
+def test_dashboard_api_offline(monkeypatch):
+    server = Mock()
+    monkeypatch.setattr("birdcam.pipeline.ThreadingHTTPServer", server)
+    monkeypatch.setattr("birdcam.discovery.discover_streams", lambda: list(PRESETS))
+    registry = StreamRegistry("rtsp://user:secret@camera/live", "Berlin")
+    start = Mock()
+    monkeypatch.setattr(registry, "refresh", start)
+    mjpeg = MJPEGServer(registry)
+    start.assert_called_once_with(background=True)
+    monkeypatch.delattr(registry, "refresh")
+    handler = server.call_args.args[1]
+
+    def request(method, path, body=None):
+        data = json.dumps(body).encode()
+        headers = (
+            f"{method} {path} HTTP/1.0\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(data)}\r\n\r\n"
+        )
+        sock = Mock()
+        sock.makefile.return_value = io.BytesIO(headers.encode() + data)
+        handler(sock, ("127.0.0.1", 1), server)
+        response = b"".join(call.args[0] for call in sock.sendall.call_args_list)
+        head, payload = response.split(b"\r\n\r\n", 1)
+        return int(head.split()[1]), json.loads(payload)
+
+    code, state = request("GET", "/api/streams")
+    assert code == 200 and state["city"] == "Berlin"
+    assert "secret" not in str(state) and state["streams"][0]["url"] == state["source"]
+    assert request("POST", "/api/streams/refresh")[0] == 200
+    assert request("POST", "/api/streams/refresh")[0] == 429
+    for url in [
+        state["source"],
+        "file:///etc/passwd",
+        "C:\\cam.mp4",
+        "0",
+        "http://localhost/",
+        "https://youtube.com.evil/watch?v=x10vL6_47Dw",
+        "https://youtube.com@127.0.0.1/",
+        PRESETS[0].url + "\n",
+        PRESETS[0].url + "&extra=1",
+        WATCH_URL + "short",
+        None,
+        [],
+    ]:
+        assert request("POST", "/api/source", {"url": url})[0] == 400
+        assert registry.pending is None
+    code, state = request("POST", "/api/source", {"url": PRESETS[0].url})
+    assert code == 202 and state["switching"] and registry.pending.city == "Ithaca"
+    assert request("POST", "/api/source", {"url": PRESETS[1].url})[0] == 409
+    registry.complete(registry.pending)
+    assert request("GET", "/api/streams")[1]["streams"][0]["city"] == "Ithaca"
+    assert request("POST", "/api/source", {"url": "https://youtube.com/watch?v=01234567890"})[0] == 202
+    mjpeg.release()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_pipeline_hot_switch_and_rollback(tmp_path, monkeypatch, failure):
+    detector = BirdDetector(mock=True)
+    pipeline = pipeline_for(tmp_path, detector, output_mode="mjpeg", city_name="Berlin")
+    old = pipeline.source
+    old.release = Mock(wraps=old.release)
+    pipeline.process_frame(old.get_frame())
+    candidate = Mock()
+    candidate.get_frame.return_value = None if failure else old.get_frame()
+    factory = Mock(return_value=candidate)
+    monkeypatch.setattr("birdcam.pipeline.VideoSource", factory)
+    monkeypatch.setattr("birdcam.pipeline.MJPEGServer", Mock())
+    weather = Mock()
+    weather.return_value.text = "Weather"
+    monkeypatch.setattr("birdcam.pipeline.Weather", weather)
+    assert pipeline.streams.request_switch(PRESETS[1].url)
+    assert pipeline.run(max_frames=1) == 1
+    factory.assert_called_once_with(PRESETS[1].url)
+    assert old.release.called and candidate.release.called
+    assert list(pipeline.tracker.tracks) == [2] and pipeline.hud.bird_count == 0
+    state = pipeline.streams.state()
+    assert not state["switching"]
+    if failure:
+        assert state["source"] == "synthetic" and state["error"] and pipeline.source is old
+        weather.assert_called_once_with("Berlin")
+    else:
+        assert state["source"] == PRESETS[1].url and pipeline.source is candidate
+        assert state["city"] == "El Valle de Anton"
+        weather.assert_called_with("El Valle de Anton")
+        assert not state["error"]
+
+
+def test_unknown_camera_clears_weather(tmp_path, monkeypatch):
+    pipeline = pipeline_for(tmp_path, BirdDetector(mock=True), output_mode="mjpeg")
+    old_weather = Mock()
+    pipeline.weather = old_weather
+    monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url: VideoSource("synthetic"))
+    pipeline.streams.request_switch(WATCH_URL + "01234567890")
+    pipeline._switch_source(pipeline.streams.pending)
+    old_weather.close.assert_called_once()
+    assert pipeline.weather is None and pipeline.streams.state()["city"] == ""

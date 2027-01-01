@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 from birdcam.classifier import DEFAULT_LABELS, BirdSpeciesClassifier
 from birdcam.detector import BirdDetector
 from birdcam.pipeline import BirdcamPipeline
-from birdcam.sources import VideoSource
+from birdcam.sources import VideoSource, configure_ffmpeg_logging
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -59,12 +59,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--device", choices=["auto", "edgetpu", "cpu"], default=os.getenv("DEVICE", "auto"))
     parser.add_argument("--host", default=os.getenv("HOST", "127.0.0.1"))
-    parser.add_argument("--city", default=os.getenv("CITY_NAME", "Halle (Saale)"))
+    parser.add_argument("--city", default=os.getenv("CITY_NAME"))
     parser.add_argument("--privacy-threshold", type=float, default=os.getenv("PRIVACY_THRESHOLD", "0.55"))
+    parser.add_argument("--verbose-ffmpeg", action="store_true", help="Show FFmpeg diagnostics")
+    parser.add_argument(
+        "--tile-mode", choices=["auto", "off", "2x2"], default="auto",
+        help="Add two rotating tiles per frame (auto on EdgeTPU at widths >= 960)",
+    )
     parser.add_argument("--species-device", choices=["auto", "edgetpu", "cpu"], default="auto")
     parser.add_argument("--species-model")
     parser.add_argument("--species-labels", default=DEFAULT_LABELS)
-    parser.add_argument("--species-threshold", type=float, default=0.70)
+    parser.add_argument("--species-threshold", type=float, default=0.65)
     parser.add_argument("--no-species", action="store_true")
     parser.add_argument(
         "--mock-detector",
@@ -73,7 +78,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Use synthetic detector for offline testing",
     )
     parser.add_argument("--max-frames", type=int, default=None, help="Stop after N processed frames")
-    parser.add_argument("--confidence", type=float, default=float(os.getenv("CONFIDENCE_THRESHOLD", "0.30")))
+    parser.add_argument(
+        "--confidence",
+        type=float,
+        default=float(os.getenv("CONFIDENCE_THRESHOLD", "0.28")),
+    )
     parser.add_argument(
         "--draw-all",
         action="store_true",
@@ -88,6 +97,7 @@ def main() -> None:
     args = build_parser().parse_args()
 
     source_uri = _resolve_source(args.source)
+    configure_ffmpeg_logging(source_uri, args.verbose_ffmpeg)
     model_path = _resolve_model_path(args.model)
     detector = BirdDetector(
         model_path=model_path,
@@ -120,6 +130,7 @@ def main() -> None:
         city_name=args.city,
         log_interval_sec=float(os.getenv("LOG_INTERVAL_SEC", "5.0")),
         draw_all_classes=args.draw_all,
+        tile_mode=args.tile_mode,
     )
     processed = pipeline.run(max_frames=args.max_frames)
     logger.info("Processed %d frames (backend=%s, output=%s).", processed, detector.backend, args.output)
