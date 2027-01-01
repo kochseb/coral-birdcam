@@ -11,9 +11,15 @@ h1{font-size:1.45rem;margin:0}output{color:#86e5b3}
 img{display:block;width:100%;min-height:120px;border-radius:12px;background:#080b09;margin:1.4rem 0}
 footer{color:#bdd0c9}.controls{margin-top:1rem;gap:.5rem;flex-wrap:wrap}
 .camera,.settings{display:flex;align-items:center;gap:.5rem;min-width:0}
-.camera{flex:1 1 22rem;max-width:38.25rem}.settings{flex:0 1 auto}
-#source{flex:1}#tiles{flex:none}
-@media(max-width:500px){.settings{width:100%}#confidence{flex:1}.settings select{font-size:.875rem;padding:0 .4rem}}
+.camera{flex:1 1 19rem}.settings{flex:1 1 39rem;flex-wrap:wrap}
+#source{flex:1;max-width:none}#tiles{flex:none}
+#confidence,#species{flex:1 1 14rem;max-width:none}
+#species.unavailable{cursor:default}
+@media(max-width:680px){
+  .settings select{font-size:.875rem;padding:0 .4rem}
+  #confidence{flex-basis:100%}#species{flex-basis:12rem}
+}
+@media(max-width:340px){#tiles{flex:1 1 100%}}
 select,button,a{box-sizing:border-box;height:42px;border:1px solid #3b524b;border-radius:8px;
   background:#1b2926;color:#e5efeb;cursor:pointer;font:inherit}
 select{max-width:32rem;min-width:0;padding:0 .7rem;text-overflow:ellipsis}
@@ -42,6 +48,13 @@ button,a{flex:none;width:42px;text-align:center;line-height:38px;font-size:1.3re
       <option value="0.42">Conf 0.42 (Close-up / Clean)</option>
       <option value="0.55">Conf 0.55 (Strict)</option>
     </select>
+    <select id="species" aria-label="Species confidence" disabled>
+      <option value="off">Species Off</option>
+      <option value="0.18">Species 0.18 (Eager)</option>
+      <option value="0.30">Species 0.30 (Balanced)</option>
+      <option value="0.45">Species 0.45 (Confident)</option>
+      <option value="0.65">Species 0.65 (Strict)</option>
+    </select>
     <select id="tiles" aria-label="Tile mode" disabled>
       <option value="auto">Tiles auto</option>
       <option value="off">Tiles off</option>
@@ -53,7 +66,7 @@ button,a{flex:none;width:42px;text-align:center;line-height:38px;font-size:1.3re
 <script>
 const byId = id => document.getElementById(id);
 const select = byId('source'), reload = byId('reload'), link = byId('open'), feed = byId('feed');
-const confidence = byId('confidence'), tiles = byId('tiles');
+const confidence = byId('confidence'), species = byId('species'), tiles = byId('tiles');
 const youtube = /^https:\/\/(www\.)?youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}$/;
 let current, listKey, switching = false, generation = 0, timer, reconnectTimer;
 function reconnect(){
@@ -61,6 +74,15 @@ function reconnect(){
   feed.src = '/stream.mjpg?t=' + Date.now();
 }
 feed.onerror = () => { reconnectTimer = setTimeout(reconnect, 2000); };
+
+function selectPreset(control, label, value){
+  let preset = Array.from(control.options).find(opt => Number(opt.value) === value);
+  if(!preset){
+    preset = new Option(label + ' ' + value + ' (Custom)', value);
+    control.add(preset);
+  }
+  control.value = preset.value;
+}
 
 function render(state){
   const key = JSON.stringify(state.streams);
@@ -81,12 +103,12 @@ function render(state){
   if(!state.switching && (switching || (current && current !== state.source))) reconnect();
   current = state.source;
   switching = state.switching;
-  let preset = Array.from(confidence.options).find(opt => Number(opt.value) === state.confidence);
-  if(!preset){
-    preset = new Option('Conf ' + state.confidence + ' (Custom)', state.confidence);
-    confidence.add(preset);
-  }
-  confidence.value = preset.value;
+  selectPreset(confidence, 'Conf', state.confidence);
+  selectPreset(species, 'Species', state.species_threshold);
+  species.options[0].text = state.species_available ? 'Species Off' : 'Species unavailable';
+  if(!state.species_enabled) species.value = 'off';
+  species.classList.toggle('unavailable', !state.species_available);
+  species.disabled = switching || !state.species_available;
   tiles.value = state.tile_mode;
   select.disabled = confidence.disabled = tiles.disabled = switching;
   reload.disabled = switching || state.discovering;
@@ -97,7 +119,7 @@ async function refresh(action, body){
   clearTimeout(timer);
   const request = ++generation;
   if(action){
-    select.disabled = reload.disabled = confidence.disabled = tiles.disabled = true;
+    select.disabled = reload.disabled = confidence.disabled = species.disabled = tiles.disabled = true;
     switching = action === 'source';
     byId('notice').textContent = action === 'settings' ? 'Updating settings…' :
       switching ? 'Switching camera…' : 'Finding live streams…';
@@ -133,6 +155,9 @@ async function refresh(action, body){
   }
 }
 confidence.onchange = () => refresh('settings', {confidence:Number(confidence.value)});
+species.onchange = () => refresh('settings', species.value === 'off'
+  ? {species_enabled:false}
+  : {species_enabled:true, species_threshold:Number(species.value)});
 tiles.onchange = () => refresh('settings', {tile_mode:tiles.value});
 reload.onclick = () => refresh('streams/refresh');
 select.onchange = () => {

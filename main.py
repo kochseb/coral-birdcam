@@ -13,7 +13,7 @@ if __name__ == "__main__":
 if "--verbose-ffmpeg" in sys.argv:
     os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "32")
 else:
-    os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "16")
+    os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "8")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -73,7 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--species-device", choices=["auto", "edgetpu", "cpu"], default="auto")
     parser.add_argument("--species-model")
     parser.add_argument("--species-labels")
-    parser.add_argument("--species-threshold", type=float, default=0.45)
+    parser.add_argument("--species-threshold", type=float, default=0.30)
     parser.add_argument("--no-species", action="store_true")
     parser.add_argument(
         "--mock-detector",

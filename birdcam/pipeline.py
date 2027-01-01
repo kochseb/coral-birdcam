@@ -302,7 +302,10 @@ class MJPEGServer:
                         health = parent._health
                     # The capture thread may be blocked reconnecting. Age out
                     # completed passes even when no new frame arrives.
-                    self._json({**health, **settings(), **metrics.snapshot()})
+                    current = {**health, **settings(), **metrics.snapshot()}
+                    if not current["species_enabled"]:
+                        current.update(last_top_species=None, last_top_species_conf=None)
+                    self._json(current)
                 elif self.path.partition("?")[0] == "/stream.mjpg":
                     self.send_response(200)
                     self.send_header("Age", "0")
@@ -400,7 +403,7 @@ class BirdcamPipeline:
         host: str = "127.0.0.1",
         privacy_threshold: float = 0.55,
         classifier: BirdSpeciesClassifier | None = None,
-        species_threshold: float = 0.45,
+        species_threshold: float = 0.30,
         max_snapshots: int = 200,
         tile_mode: str = "auto",
     ) -> None:
@@ -426,6 +429,7 @@ class BirdcamPipeline:
         self._settings_lock = threading.Lock()
         self.metrics = InferenceMetrics()
         self.worker = SpeciesWorker(classifier, self.metrics) if classifier and classifier.enabled else None
+        self.species_enabled = self.worker is not None
         self.tracker = Tracker(box_hold_sec)
         self.hud = HUDManager(detector.backend)
         self.tile_mode = tile_mode
@@ -479,9 +483,10 @@ class BirdcamPipeline:
         # release() leaves the original VideoSource able to reconnect on its
         # next get_frame(), including a fresh yt-dlp resolution on rollback.
         self.source.release()
-        if self.worker:
-            self.worker.last_top = None
-        self.tracker.tracks.clear()  # Keep IDs monotonic to discard late worker votes.
+        with self._settings_lock:
+            if self.worker:
+                self.worker.reset()
+            self.tracker.tracks.clear()
         self._frame_index = 0
         candidate = None
         try:
@@ -505,27 +510,48 @@ class BirdcamPipeline:
         """Validate the entire request before applying it between inference frames."""
         with self._settings_lock:
             if changes is not None:
-                if not changes or changes.keys() - {"confidence", "tile_mode"}:
-                    raise ValueError("Expected confidence or tile_mode")
+                allowed = {"confidence", "tile_mode", "species_enabled", "species_threshold"}
+                if not changes or changes.keys() - allowed:
+                    raise ValueError("Invalid settings")
                 mode = changes.get("tile_mode", self.tile_mode)
                 if mode not in ("auto", "off", "2x2"):
                     raise ValueError("Invalid tile mode")
+                enabled = changes.get("species_enabled", self.species_enabled)
+                if not isinstance(enabled, bool) or (enabled and self.worker is None):
+                    raise ValueError("Invalid or unavailable species setting")
+                for key in ("confidence", "species_threshold"):
+                    if key in changes:
+                        value = changes[key]
+                        if type(value) not in (int, float) or not math.isfinite(value):
+                            raise ValueError(f"Expected finite {key}")
+
                 if "confidence" in changes:
-                    value = changes["confidence"]
-                    if type(value) not in (int, float) or not math.isfinite(value):
-                        raise ValueError("Expected finite confidence")
-                    self.detector.confidence_threshold = max(0.15, min(0.85, float(value)))
+                    self.detector.confidence_threshold = max(0.15, min(0.85, float(changes["confidence"])))
+                if "species_threshold" in changes:
+                    self.species_threshold = max(0.10, min(0.90, float(changes["species_threshold"])))
+                if self.species_enabled and not enabled:
+                    self.worker.reset()
+                    for track in self.tracker.tracks.values():
+                        track.votes.clear()
+                        track.last_job = -float("inf")
+                self.species_enabled = enabled
                 self.tile_mode = mode
+            active = self.worker if self.species_enabled else None
             return {
                 "confidence": self.detector.confidence_threshold,
+                "species_available": self.worker is not None,
+                "species_enabled": self.species_enabled,
                 "species_threshold": self.species_threshold,
+                "species_backend": active.backend if active else "disabled",
+                "species_ms": active.last_ms if active else 0.0,
                 "tile_mode": self.tile_mode,
             }
 
     def _health(self, status: str) -> dict[str, Any]:
-        top = self.worker.last_top if self.worker else None
+        settings = self.settings()
+        top = self.worker.last_top if settings["species_enabled"] else None
         return {
-            **self.settings(),
+            **settings,
             **self.metrics.snapshot(),
             "last_top_species": top[0] if top else None,
             "last_top_species_conf": top[1] if top else None,
@@ -599,13 +625,17 @@ class BirdcamPipeline:
             else:
                 full = _detect_pass(self.detector, frame, self.metrics)
                 result = DetectionResult(_nms_detections(full.detections), full.inference_ms, full.backend)
-        self._frame_index += 1
-        self.hud.tpu_latency = result.inference_ms
-        now = time.monotonic()
-        birds = [d for d in result.detections if self._is_bird(d) and d.confidence >= confidence]
-        seen = self.tracker.update(birds, now)
-        if self.worker:
-            self.worker.update(frame, self.tracker.tracks, seen, now)
+            self._frame_index += 1
+            self.hud.tpu_latency = result.inference_ms
+            now = time.monotonic()
+            birds = [d for d in result.detections if self._is_bird(d) and d.confidence >= confidence]
+            seen = self.tracker.update(birds, now)
+            if self.species_enabled:
+                self.worker.update(frame, self.tracker.tracks, seen, now)
+            displays = [
+                (track, track.display(self.species_threshold, self.species_enabled))
+                for track in self.tracker.tracks.values()
+            ]
 
         annotated = frame.copy()
         for det in result.detections:
@@ -614,8 +644,7 @@ class BirdcamPipeline:
                     apply_privacy_blur(annotated, det.bbox_xyxy)
             elif self.draw_all_classes and not self._is_bird(det):
                 _draw_detection_box(annotated, det)
-        for track in self.tracker.tracks.values():
-            display = track.display(self.species_threshold)
+        for track, display in displays:
             self._log_track(track, display)
             _draw_detection_box(annotated, display)
 
@@ -645,7 +674,8 @@ class BirdcamPipeline:
                 if frame is None:
                     if self.source.eof:
                         break
-                    self.tracker.update([], time.monotonic())
+                    with self._settings_lock:
+                        self.tracker.update([], time.monotonic())
                     health = self._heartbeat("reconnecting")
                     if self._mjpeg:
                         self._mjpeg.update_health(health)

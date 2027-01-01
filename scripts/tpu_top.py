@@ -60,7 +60,12 @@ def render(data: dict, thermal: str = "") -> str:
     load = min(100.0, max(0.0, float(data.get("tpu_load_pct") or 0)))
     filled = round(load / 10)
     bar = "#" * filled + "-" * (10 - filled)
-    top = data.get("last_top_species")
+    # Older status files only reported cpu_species_ms.
+    backend = data.get("species_backend", "cpu" if data.get("cpu_species_ms") else "disabled")
+    device = {"edgetpu": "TPU", "cpu": "CPU"}.get(backend)
+    elapsed = data.get("species_ms", data.get("cpu_species_ms")) or 0
+    stage = f"Stage-2 {device} {elapsed:.1f} ms" if device else "Stage-2 off"
+    top = data.get("last_top_species") if device else None
     guess = f"{top} {data.get('last_top_species_conf') or 0:.0%}" if top else "-"
     if data.get("tpu_temp_c") is not None:
         thermal = f"TPU {data['tpu_temp_c']:.1f} C"
@@ -68,7 +73,7 @@ def render(data: dict, thermal: str = "") -> str:
         f"TPU Load [{bar}] {load:.1f}%",
         f"{data.get('per_pass_ms') or 0:.1f} ms/pass ({data.get('tpu_passes_per_sec') or 0}/s)",
         f"FPS {data.get('fps') or 0:.1f}",
-        f"Stage-2 CPU {data.get('cpu_species_ms') or 0:.1f} ms",
+        stage,
         f"Top: {guess}",
         f"Sightings {data.get('bird_count') or 0}",
     ]

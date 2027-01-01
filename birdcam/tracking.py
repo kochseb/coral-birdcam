@@ -44,18 +44,20 @@ class Track:
     last_job: float = -float("inf")
     votes: deque[tuple[str, float]] = field(default_factory=lambda: deque(maxlen=5))
 
-    def display(self, threshold: float) -> TrackDisplay:
+    def display(self, threshold: float, species_enabled: bool = True) -> TrackDisplay:
+        if not species_enabled or not self.votes:
+            return TrackDisplay(self.class_id, "bird", self.det_confidence, self.bbox_xyxy)
         candidate = None
         scores = Counter()
         for name, score in self.votes:
             scores[name] += score
-        if scores:
-            name, total = scores.most_common(1)[0]
-            confidence = total / len(self.votes)
-            if confidence >= threshold:
-                return TrackDisplay(self.class_id, name, confidence, self.bbox_xyxy)
-            if confidence >= 0.15:
-                candidate = name, confidence
+        name, total = scores.most_common(1)[0]
+        confidence = total / len(self.votes)
+        if confidence >= threshold:
+            return TrackDisplay(self.class_id, name, confidence, self.bbox_xyxy)
+        candidate_floor = max(0.10, min(0.15, threshold * 0.5))
+        if confidence >= candidate_floor:
+            candidate = name, confidence
         return TrackDisplay(self.class_id, "bird", self.det_confidence, self.bbox_xyxy, candidate)
 
 
@@ -99,53 +101,102 @@ class Tracker:
         return seen
 
 
+def _spatial_match(
+    bbox: tuple[int, int, int, int], tracks: dict[int, Track]
+) -> Track | None:
+    """Recover a re-identified bird, preferring tight overlap over containment."""
+    best = None
+    best_score = (0.0, 0.0)
+    for track in tracks.values():
+        iou, io_min = box_overlap(bbox, track.bbox_xyxy)
+        if (iou >= 0.30 or io_min >= 0.45) and (iou, io_min) > best_score:
+            best, best_score = track, (iou, io_min)
+    return best
+
+
 class SpeciesWorker:
     def __init__(self, classifier: BirdSpeciesClassifier, metrics: InferenceMetrics):
         self.metrics = metrics
         self.classifier = classifier
+        self.backend = "edgetpu" if getattr(classifier, "backend", "cpu") == "edgetpu" else "cpu"
+        self._generation = 0
+        self._pending: set[int] = set()
+        self._last_timing = (0, 0.0)
         self.last_top: tuple[str, float] | None = None
         self.jobs = queue.Queue(maxsize=2)
         self.results = queue.SimpleQueue()
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
 
+    @property
+    def last_ms(self) -> float:
+        generation, elapsed = self._last_timing
+        return elapsed if generation == self._generation else 0.0
+
+    def reset(self) -> None:
+        # A running invoke cannot be cancelled. Tag results so a spatial match
+        # can never transfer a vote across cameras or a pause/resume boundary.
+        self._generation += 1
+        self.last_top = None
+        self._pending.clear()
+        while True:
+            try:
+                self.jobs.get_nowait()
+            except queue.Empty:
+                break
+            self.jobs.task_done()
+
     def _run(self):
         while not self.stop_event.is_set():
             try:
-                key, crop = self.jobs.get(timeout=0.1)
+                generation, key, box, crop = self.jobs.get(timeout=0.1)
             except queue.Empty:
                 continue
+            vote = None
             try:
+                if generation != self._generation:
+                    continue
                 start = time.perf_counter()
                 vote = self.classifier.classify_crop(crop)
-                if getattr(self.classifier, "backend", "cpu") == "edgetpu":
+                if self.backend == "edgetpu":
                     # The classifier times inside the shared lock, excluding waits.
-                    self.metrics.record_tpu(self.classifier.last_inference_ms)
+                    elapsed = self.classifier.last_inference_ms
+                    self.metrics.record_tpu(elapsed)
                 else:
-                    self.metrics.record_cpu_species((time.perf_counter() - start) * 1000)
-                self.results.put((key, vote))
+                    elapsed = (time.perf_counter() - start) * 1000
+                    self.metrics.record_cpu_species(elapsed)
+                self._last_timing = generation, round(elapsed, 3)
             except Exception as exc:  # noqa: BLE001 - keep the worker alive across native runtime errors
                 logger.warning("Species classification failed: %s", exc)
             finally:
+                self.results.put((generation, key, box, vote))
                 self.jobs.task_done()
 
     def update(self, frame: np.ndarray, tracks: dict[int, Track], seen: list[Track], now: float):
         while not self.results.empty():
-            key, vote = self.results.get_nowait()
-            if key in tracks and vote:
-                tracks[key].votes.append(vote)
-                self.last_top = vote
+            generation, key, box, vote = self.results.get_nowait()
+            if generation != self._generation:
+                continue
+            self._pending.discard(key)
+            if vote:
+                target = tracks.get(key) or _spatial_match(box, tracks)
+                if target is not None:
+                    target.votes.append(vote)
+                    self.last_top = vote
         # Prioritize the longest waiting tracks and defer excess crops to later frames.
         submitted = 0
         for track in sorted(seen, key=lambda t: t.last_job):
             if submitted == 2 or self.jobs.full() or now - track.last_job < 0.5:
                 break
+            if track.track_id in self._pending:
+                continue
             crop = crop_bird(frame, track.bbox_xyxy)
             if crop is None:
                 continue
             if not self.thread.is_alive():
                 self.thread.start()
-            self.jobs.put_nowait((track.track_id, crop))
+            self.jobs.put_nowait((self._generation, track.track_id, track.bbox_xyxy, crop))
+            self._pending.add(track.track_id)
             track.last_job = now
             submitted += 1
 

@@ -11,6 +11,9 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
+# Windows OpenCV may cache the native FFmpeg level at import time.
+os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "32" if "--verbose-ffmpeg" in sys.argv else "8")
+
 import cv2
 import numpy as np
 
@@ -39,9 +42,9 @@ def is_web_stream_url(source: str) -> bool:
 
 def configure_ffmpeg_logging(source: str, verbose: bool = False) -> None:
     # Native errors can contain credentials. An explicit setting takes precedence.
-    level = "-8" if redact_source_url(source) != source else "16"
+    level = "-8" if redact_source_url(source) != source else "8"
     configured = os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "32" if verbose else level)
-    if verbose or configured not in ("-8", "16") or "OPENCV_LOG_LEVEL" in os.environ:
+    if verbose or configured not in ("-8", "8") or "OPENCV_LOG_LEVEL" in os.environ:
         return
     api = getattr(getattr(cv2, "utils", None), "logging", cv2)
     setter = getattr(cv2, "setLogLevel", None) or getattr(api, "setLogLevel", None)
@@ -207,6 +210,9 @@ class VideoSource:
         if not self.live:
             self.eof = True
             return None
+        logger.warning(
+            "Lost stream %s, reconnecting in %.1f s", redact_source_url(self.raw_source), self._current_backoff
+        )
         time.sleep(self._current_backoff)
         self._current_backoff = min(self.max_backoff, self._current_backoff * 2)
         return None

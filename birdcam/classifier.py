@@ -58,6 +58,8 @@ class BirdSpeciesClassifier:
         tpu_lock: threading.Lock | None = None,
     ):
         self.enabled = False
+        self.backend = "disabled"
+        self.last_inference_ms = 0.0
         self.tpu_lock = tpu_lock or threading.Lock()
         self.delegate = None
         if device not in ("auto", "edgetpu", "cpu"):
@@ -68,9 +70,6 @@ class BirdSpeciesClassifier:
         attempts = [("edgetpu", tpu), ("cpu", cpu)]
         if device == "cpu":
             attempts = [("cpu", cpu)]
-        elif device == "auto" and delegate is not None:
-            # Leave Stage-1 weights resident on the shared Coral whenever possible.
-            attempts.reverse()
         elif device == "edgetpu" and model_path and not Path(tpu).is_file():
             attempts[0] = ("edgetpu", path)
         self.labels = {}
@@ -94,8 +93,17 @@ class BirdSpeciesClassifier:
                 with self._lock:
                     engine = interpreter(model_path=model, **kwargs)
                     engine.allocate_tensors()
-                self.input = engine.get_input_details()[0]
-                self.output = engine.get_output_details()[0]
+                    input_detail = engine.get_input_details()[0]
+                    output_detail = engine.get_output_details()[0]
+                    if use_tpu:
+                        # Some delegate failures surface only on the first invocation.
+                        shape = input_detail.get("shape", (1, 224, 224, 3))
+                        dtype = input_detail["dtype"]
+                        probe = np.full(shape, 128 if dtype == np.uint8 else 0, dtype=dtype)
+                        engine.set_tensor(input_detail["index"], probe)
+                        engine.invoke()
+                self.input = input_detail
+                self.output = output_detail
                 self.interpreter = engine
                 self.delegate = delegate if use_tpu else None
                 self.backend = backend
@@ -103,7 +111,10 @@ class BirdSpeciesClassifier:
                 logger.info("Stage-2 enabled backend=%s model=%s", backend, model)
                 return
             except Exception as exc:  # noqa: BLE001 - optional native runtimes raise backend-specific errors
-                logger.warning("Stage-2 load failed backend=%s model=%s: %s", backend, model, exc)
+                logger.warning(
+                    "Stage-2 load failed backend=%s model=%s: %s%s",
+                    backend, model, exc, " (falling back to CPU)" if backend == "edgetpu" else "",
+                )
         logger.info("No usable species model, Stage-2 disabled")
 
     def classify_crop(self, crop: np.ndarray) -> tuple[str, float] | None:

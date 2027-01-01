@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import os
+import runpy
 import sys
 import threading
 from pathlib import Path
@@ -51,7 +52,7 @@ from birdcam.pipeline import (
     apply_privacy_blur,
 )
 from birdcam.sources import VideoSource, redact_source_url, resolve_ytdlp_command
-from birdcam.tracking import Track, Tracker
+from birdcam.tracking import Track, Tracker, _spatial_match
 from birdcam.weather import Weather, wmo_label
 from main import build_parser
 from scripts import tpu_top
@@ -294,7 +295,8 @@ def test_privacy_threshold_and_canonical_labels(tmp_path):
 
 
 @pytest.mark.parametrize("dtype,zp", [(np.uint8, 0), (np.int8, -128)])
-def test_species_contract(tmp_path, monkeypatch, dtype, zp, caplog):
+@pytest.mark.parametrize("device", ["auto", "edgetpu"])
+def test_species_contract(tmp_path, monkeypatch, dtype, zp, caplog, device):
     labels = tmp_path / "labels"
     labels.write_text("0  background\n1  Parus major (Great Tit)\n")
     assert load_species_labels(labels) == {1: "Great Tit"}
@@ -321,30 +323,38 @@ def test_species_contract(tmp_path, monkeypatch, dtype, zp, caplog):
     engine.invoke.side_effect = lambda: locks.append(lock.locked())
     factory = Mock(return_value=engine)
     monkeypatch.setattr("birdcam.classifier._resolve_interpreter_api", lambda: (factory, None))
-    classifier = BirdSpeciesClassifier(str(cpu), str(labels), "edgetpu", delegate, lock)
+    classifier = BirdSpeciesClassifier(str(cpu), str(labels), device, delegate, lock)
     factory.assert_called_once_with(model_path=str(tpu), experimental_delegates=[delegate])
+    assert classifier.backend == "edgetpu" and classifier.delegate is delegate
+    assert classifier.tpu_lock is lock and locks == [True, True]
+    engine.invoke.assert_called_once()  # Warmup before the classifier is advertised as ready.
     frame = np.full((100, 120, 3), (10, 30, 50), np.uint8)
     assert crop_bird(frame, (0, 0, 47, 80)) is None
     crop = crop_bird(frame, (0, 0, 100, 60))
     assert crop.shape == (69, 115, 3)
     assert classifier.classify_crop(crop) == ("Great Tit", 0.875)
-    assert locks == [True, True]
+    assert locks == [True, True, True]
     pixels = engine.set_tensor.call_args.args[1]
     assert pixels.shape == (1, 224, 224, 3)
     assert tuple(pixels[0, 0, 0]) == (128, 128, 128)
     assert tuple(pixels[0, 112, 112]) == (50, 30, 10)
-    failed = Mock()
-    failed.allocate_tensors.side_effect = RuntimeError("delegate busy")
-    factory.side_effect = [failed, engine]
-    fallback = BirdSpeciesClassifier(str(cpu), str(labels), "edgetpu", delegate, lock)
-    assert fallback.enabled and fallback.delegate is None
-    assert f"backend=edgetpu model={tpu}: delegate busy" in caplog.text
-    factory.assert_called_with(model_path=str(cpu))
+    for method in ("allocate_tensors", "invoke"):
+        failed = Mock()
+        failed.get_input_details.return_value = engine.get_input_details.return_value
+        failed.get_output_details.return_value = engine.get_output_details.return_value
+        getattr(failed, method).side_effect = RuntimeError(f"{method} failed")
+        factory.side_effect = [failed, engine]
+        fallback = BirdSpeciesClassifier(str(cpu), str(labels), device, delegate, lock)
+        assert fallback.enabled and fallback.backend == "cpu" and fallback.delegate is None
+        assert f"backend=edgetpu model={tpu}: {method} failed" in caplog.text
+        factory.assert_called_with(model_path=str(cpu))
+        assert fallback.classify_crop(crop) == ("Great Tit", 0.875)
 
 
 def test_track_votes_events_and_hold(tmp_path, monkeypatch):
     detector = BirdDetector(mock=True)
-    pipeline = pipeline_for(tmp_path, detector)
+    pipeline = pipeline_for(tmp_path, detector, classifier=Mock(enabled=True, backend="cpu"))
+    monkeypatch.setattr(pipeline.worker, "update", Mock())
     frame = np.zeros((200, 200, 3), np.uint8)
     pipeline.process_frame(frame)
     pipeline.process_frame(frame)
@@ -510,7 +520,7 @@ def test_reconnect_and_refresh(monkeypatch, caplog):
     for _ in range(3):
         assert source.get_frame() is None and not source.eof
     assert [c.args[0] for c in sleep.call_args_list] == [1, 2, 2]
-    assert "secret" not in caplog.text
+    assert "secret" not in caplog.text and "reconnecting" in caplog.text
 
 
 def test_ffmpeg_options_and_overrides(monkeypatch):
@@ -530,7 +540,7 @@ def test_ffmpeg_options_and_overrides(monkeypatch):
 
     monkeypatch.setattr(cv2, "VideoCapture", capture)
     VideoSource("https://example.org/camera").release()
-    assert opened[-1][0] == cv2.CAP_FFMPEG and opened[-1][2] == "16"
+    assert opened[-1][0] == cv2.CAP_FFMPEG and opened[-1][2] == "8"
     parsed = dict(pair.split(";") for pair in opened[-1][1].split("|"))
     assert parsed["http_persistent"] == "0" and parsed["reconnect"] == "1"
     assert setter.called and options not in os.environ
@@ -592,7 +602,7 @@ def test_species_auto_cpu_legacy_quantization(tmp_path, monkeypatch, caplog):
     labels.write_text("".join(f"Bird {i}\n" for i in range(964)) + "background\n")
     model = tmp_path / "birds.tflite"
     model.touch()
-    (tmp_path / "birds_edgetpu.tflite").touch()
+    # The CPU model is the only one available in this installation.
     engine = Mock()
     engine.get_input_details.return_value = [{"index": 0, "dtype": np.uint8, "quantization": (1 / 64, 128)}]
     engine.get_output_details.return_value = [
@@ -781,7 +791,9 @@ def test_dashboard_api_offline(monkeypatch, tmp_path):
     start = Mock()
     monkeypatch.setattr(registry, "refresh", start)
     detector = BirdDetector(mock=True, confidence_threshold=0.33)
-    pipeline = pipeline_for(tmp_path, detector, enable_privacy_blur=True)
+    pipeline = pipeline_for(
+        tmp_path, detector, enable_privacy_blur=True, classifier=Mock(enabled=True, backend="edgetpu")
+    )
     mjpeg = MJPEGServer(registry, pipeline.settings, pipeline.metrics)
     mjpeg.update_health(pipeline._health("live"))
     start.assert_called_once_with(background=True)
@@ -803,8 +815,26 @@ def test_dashboard_api_offline(monkeypatch, tmp_path):
 
     code, state = request("GET", "/api/streams")
     assert code == 200 and state["city"] == "Berlin"
-    assert state["confidence"] == 0.33 and state["species_threshold"] == 0.45
+    assert state["confidence"] == 0.33 and state["species_threshold"] == 0.30
     assert state["tile_mode"] == "auto"
+    assert state["species_available"] and state["species_enabled"]
+    assert state["species_backend"] == "edgetpu"
+    code, paused = request("POST", "/api/settings", {"species_enabled": False})
+    assert code == 200 and not paused["species_enabled"] and paused["species_available"]
+    assert paused["species_backend"] == "disabled"
+    assert request("GET", "/health.json")[1]["species_ms"] == 0
+    for invalid in [
+        {"species_enabled": 1},
+        {"species_enabled": "true"},
+        {"species_threshold": False},
+        {"species_threshold": float("inf"), "species_enabled": True, "confidence": 0.65},
+    ]:
+        assert request("POST", "/api/settings", invalid)[0] == 400
+    assert not pipeline.species_enabled and detector.confidence_threshold == 0.33
+    for value, expected in [(0, 0.10), (1, 0.90), (0.18, 0.18)]:
+        code, updated = request("POST", "/api/settings", {"species_enabled": True, "species_threshold": value})
+        assert code == 200 and updated["species_enabled"] and updated["species_backend"] == "edgetpu"
+        assert updated["species_threshold"] == pipeline.species_threshold == expected
     code, updated = request("POST", "/api/settings", {"confidence": 0.42, "tile_mode": "off"})
     assert code == 200 and updated["confidence"] == detector.confidence_threshold == 0.42
     assert updated["tile_mode"] == pipeline.tile_mode == "off"
@@ -819,7 +849,7 @@ def test_dashboard_api_offline(monkeypatch, tmp_path):
         for path in ("/health.json", "/api/streams"):
             current = request("GET", path)[1]
             assert current["confidence"] == expected and current["tile_mode"] == "off"
-            assert current["species_threshold"] == 0.45
+            assert current["species_threshold"] == 0.18 and current["species_enabled"]
     assert detector.privacy_threshold == pipeline.privacy_threshold == 0.55
     sock = Mock()
     sock.makefile.return_value = io.BytesIO(b"GET /stream.mjpg HTTP/1.0\r\n\r\n")
@@ -917,7 +947,7 @@ def test_species_pixel_contract(dtype, expected):
 
 @pytest.mark.parametrize("score,text", [
     (None, "bird 95%"), (0.149, "bird 95%"), (0.15, "bird 95% | Jacobin? 15%"),
-    (0.24, "bird 95% | Jacobin? 24%"), (0.45, "Jacobin 45%"), (0.62, "Jacobin 62%"),
+    (0.24, "bird 95% | Jacobin? 24%"), (0.30, "Jacobin 30%"), (0.45, "Jacobin 45%"), (0.62, "Jacobin 62%"),
 ])
 def test_species_label_tiers(score, text):
     track = Track(1, (20, 30, 80, 90), 0.95, 15, 0, 0.65)
@@ -944,7 +974,8 @@ def test_candidate_worker_status_and_events(tmp_path):
         assert health == json.loads(pipeline.status_path.read_text())
         assert health["last_top_species"] == "Jacobin" and health["last_top_species_conf"] == 0.24
         assert health["tpu_load_pct"] == health["tpu_passes_per_sec"] == 0
-        assert health["cpu_species_ms"] > 0
+        assert health["species_backend"] == "cpu"
+        assert health["species_ms"] == health["cpu_species_ms"] > 0
         assert not track.species_logged
         assert "species" not in json.loads(Path(pipeline.jsonl_path).read_text())["detections"][0]
         track.votes.append(("Jacobin", 1.0))
@@ -1011,6 +1042,7 @@ def test_shared_tpu_species_included_in_load(tmp_path, monkeypatch):
         health = pipeline._health("live")
         assert health["tpu_load_pct"] == 1.4 and health["tpu_passes_per_sec"] == 2
         assert health["per_pass_ms"] == 7.0 and health["cpu_species_ms"] == 0.0
+        assert health["species_backend"] == "edgetpu" and health["species_ms"] == 8.0
     finally:
         pipeline.worker.close()
 
@@ -1067,3 +1099,134 @@ def test_tpu_top_http_and_file_fallback(monkeypatch, tmp_path):
     monkeypatch.setattr(tpu_top, "urlopen", fetch)
     assert tpu_top.read_status(tpu_top.DEFAULT_URL, path)["fps"] == 41
     assert tpu_top.read_status(tpu_top.DEFAULT_URL, path)["fps"] == 12
+
+
+@pytest.mark.parametrize("script", ["main.py", "birdcam/sources.py"])
+def test_ffmpeg_import_default_and_overrides(monkeypatch, script):
+    key = "OPENCV_FFMPEG_LOGLEVEL"
+    monkeypatch.setenv(key, "48")
+    monkeypatch.setattr(sys, "argv", [script])
+    runpy.run_path(script)
+    assert os.environ[key] == "48"
+    monkeypatch.delenv(key)
+    runpy.run_path(script)
+    assert os.environ[key] == "8"
+    monkeypatch.delenv(key)
+    monkeypatch.setattr(sys, "argv", [script, "--verbose-ffmpeg"])
+    runpy.run_path(script)
+    assert os.environ[key] == "32"
+
+
+@pytest.mark.parametrize("threshold,score,expected", [
+    (0.18, 0.099, "bird 80%"),
+    (0.18, 0.10, "bird 80% | Finch? 10%"),
+    (0.24, 0.12, "bird 80% | Finch? 12%"),
+    (0.65, 0.15, "bird 80% | Finch? 15%"),
+    (0.30, 0.30, "Finch 30%"),
+])
+def test_dynamic_species_floor_and_off(threshold, score, expected):
+    track = Track(1, (0, 0, 80, 80), 0.80, 15, 0, 0.65)
+    track.votes.append(("Finch", score))
+    assert track.display(threshold).text == expected
+    assert track.display(threshold, species_enabled=False).text == "bird 80%"
+
+
+@pytest.mark.parametrize("shift,expected", [
+    (5, "House Finch 30%"),
+    (55, "House Finch 30%"),  # IoMin = 0.45, IoU below 0.30
+    (56, "bird 80%"),
+])
+def test_slow_first_vote_after_reidentification(tmp_path, monkeypatch, shift, expected):
+    now = [0.0]
+    monkeypatch.setattr("birdcam.pipeline.time.monotonic", lambda: now[0])
+    draw = Mock()
+    monkeypatch.setattr("birdcam.pipeline._draw_detection_box", draw)
+    classifier = Mock(enabled=True, backend="cpu")
+    classifier.classify_crop.side_effect = [("House Finch", 0.30), None]
+    detector = BirdDetector(mock=True)
+    first = Detection(15, "bird", 0.8, (0, 0, 100, 100))
+    second = Detection(15, "bird", 0.8, (shift, 0, shift + 100, 100))
+    detector.detect = Mock(side_effect=[DetectionResult([d], 1, "mock") for d in (first, second)])
+    pipeline = pipeline_for(tmp_path, detector, classifier=classifier)
+    frame = np.zeros((120, 200, 3), np.uint8)
+    try:
+        pipeline.process_frame(frame)
+        pipeline.worker.jobs.join()
+        now[0] = 1.8
+        pipeline.process_frame(frame)
+        assert list(pipeline.tracker.tracks) == [2]
+        assert draw.call_args.args[1].text == expected
+        assert pipeline.hud.bird_count == 0
+    finally:
+        pipeline.worker.close()
+
+
+def test_spatial_fallback_prefers_closest_box_regardless_of_order():
+    original = (60, 0, 160, 100)
+    left = Track(2, (5, 0, 105, 100), 0.95, 15, 0, 1)
+    right = Track(3, (85, 0, 185, 100), 0.75, 15, 0, 1)
+    assert _spatial_match(original, {2: left, 3: right}) is right
+    assert _spatial_match(original, {3: right, 2: left}) is right
+
+
+@pytest.mark.parametrize("reset", ["toggle", "camera"])
+def test_inflight_species_never_crosses_pause_or_source(tmp_path, monkeypatch, reset):
+    started = threading.Event()
+    finish = threading.Event()
+
+    def classify(crop):
+        started.set()
+        finish.wait(timeout=3)
+        return ("Old camera", 0.9)
+
+    classifier = Mock(enabled=True, backend="cpu", classify_crop=Mock(side_effect=classify))
+    pipeline = pipeline_for(tmp_path, BirdDetector(mock=True), classifier=classifier, output_mode="mjpeg")
+    draw = Mock()
+    monkeypatch.setattr("birdcam.pipeline._draw_detection_box", draw)
+    frame = np.zeros((200, 200, 3), np.uint8)
+    try:
+        pipeline.process_frame(frame)
+        assert started.wait(timeout=1)
+        if reset == "toggle":
+            pipeline.tracker.tracks[1].votes.append(("Old vote", 0.8))
+            pipeline.settings({"species_enabled": False})
+            pipeline.process_frame(frame)
+            assert draw.call_args.args[1].text == "bird 88%"
+            assert pipeline.worker.jobs.empty()
+            assert pipeline._health("live")["species_backend"] == "disabled"
+            pipeline.settings({"species_enabled": True})
+        else:
+            monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url: VideoSource("synthetic"))
+            monkeypatch.setattr("birdcam.pipeline.Weather", Mock())
+            pipeline._switch_source(PRESETS[0])
+        finish.set()
+        pipeline.worker.jobs.join()
+        classifier.classify_crop.side_effect = None
+        classifier.classify_crop.return_value = ("Jacobin", 0.26)
+        pipeline.process_frame(frame)
+        assert draw.call_args.args[1].text == "bird 88%"
+        pipeline.worker.jobs.join()
+        pipeline.process_frame(frame)
+        assert draw.call_args.args[1].text == "bird 88% | Jacobin? 26%"
+        assert classifier.classify_crop.call_count == 2
+    finally:
+        finish.set()
+        pipeline.worker.close()
+        if pipeline.weather:
+            pipeline.weather.close()
+
+
+def test_no_species_model_cannot_be_enabled(tmp_path):
+    pipeline = pipeline_for(tmp_path, BirdDetector(mock=True))
+    assert not pipeline.settings()["species_available"]
+    assert pipeline._health("live")["species_backend"] == "disabled"
+    with pytest.raises(ValueError):
+        pipeline.settings({"species_enabled": True})
+
+
+@pytest.mark.parametrize("backend,expected", [
+    ("edgetpu", "Stage-2 TPU 6.8 ms"), ("cpu", "Stage-2 CPU 6.8 ms"), ("disabled", "Stage-2 off")
+])
+def test_tpu_top_reports_active_species_backend(backend, expected):
+    line = tpu_top.render({"species_backend": backend, "species_ms": 6.8, "cpu_species_ms": 1800})
+    assert expected in line and "1800" not in line
