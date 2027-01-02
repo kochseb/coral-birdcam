@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -138,6 +139,10 @@ def test_probe_port(monkeypatch, mode):
 
 
 def test_service_start_idempotent_rotation_and_stop(service, monkeypatch):
+    deno_bin = service / ".deno" / "bin"
+    deno_bin.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(service))
+    monkeypatch.setenv("USERPROFILE", str(service))
     live = ("birdcam", {"status": "live", "backend": "cpu_tflite"})
     ctl.probe_port.side_effect = [("free", {}), live, live, live, ("free", {})]
     child = Mock(pid=45678)
@@ -150,6 +155,7 @@ def test_service_start_idempotent_rotation_and_stop(service, monkeypatch):
     assert ctl.main(["start"]) == ctl.main(["status"]) == 0
     assert ctl.read_pid() == child.pid and ctl.LOG.with_suffix(".log.old").exists()
     spawn.assert_called_once()
+    assert spawn.call_args.kwargs["env"]["PATH"].split(os.pathsep)[0] == str(deno_bin)
     cmd = spawn.call_args.args[0]
     assert cmd[1] == str(service / "main.py")
     assert cmd[cmd.index("--output") + 1] == "mjpeg" and cmd[cmd.index("--device") + 1] == "auto"

@@ -8,7 +8,10 @@ body{background:#101615;color:#e5efeb;font:16px system-ui;margin:auto;max-width:
 header,footer,.controls{display:flex;align-items:center;gap:.8rem}
 header,footer{justify-content:space-between;flex-wrap:wrap}
 h1{font-size:1.45rem;margin:0}output{color:#86e5b3}
-img{display:block;width:100%;min-height:120px;border-radius:12px;background:#080b09;margin:1.4rem 0}
+#feed[hidden],#placeholder[hidden]{display:none}
+#placeholder:not([hidden]){display:grid;place-content:center;aspect-ratio:16/9;text-align:center;color:#bdd0c9}
+#placeholder strong{color:#e5efeb;font-size:1.35rem}
+img,#placeholder{display:block;width:100%;min-height:120px;max-height:max(200px,calc(100dvh - 23rem));object-fit:contain;border-radius:12px;background:#080b09;margin:1.4rem 0}
 footer{color:#bdd0c9}.controls{margin-top:1rem;gap:.5rem;flex-wrap:wrap}
 .camera,.scope,.settings{display:flex;align-items:center;gap:.5rem;min-width:0}
 .camera{flex:2 1 24rem}.scope{flex:1 1 21rem}.settings{flex:1 1 100%;flex-wrap:wrap}
@@ -32,14 +35,46 @@ button,a{flex:none;width:42px;text-align:center;line-height:38px;font-size:1.3re
 #notice.error{color:#ffb198}
 #diagnostic{color:#ffda8b;background:#392a13;border:1px solid #c78d36;border-radius:8px;
   padding:.75rem 1rem;margin-top:1rem;line-height:1.45}
+.camera{flex-basis:100%;flex-wrap:wrap}
+#source{flex:1 1 17rem;min-width:0}
+#pause,#remove,.actions button{width:auto;padding:0 .9rem;font:600 .94rem system-ui}
+#remove,.off{color:#ffb198}
+#privacy{font-size:.8rem;border:1px solid #405b4e;border-radius:20px;padding:.3rem .65rem}
+#privacy:not(.off){color:#94dfb6}
+dialog{background:#15201d;color:inherit;width:min(34rem,85vw);border:1px solid #405b4e;border-radius:16px;padding:1.35rem}
+dialog::backdrop{background:#060c0bc9}
+h2{font-size:1.25rem;margin:0 0 1.2rem}
+dialog label{display:block;color:#ccded6;font-size:.92rem;margin:.9rem 0 0;min-width:0}
+dialog input,dialog select{margin-top:.4rem;width:100%;max-width:none;box-sizing:border-box;font:1rem system-ui}
+input{background:#0d1412;color:#fff;border:1px solid #3b524b;border-radius:8px;padding:.65rem}
+input::placeholder{font-size:.86rem;color:#91aaa0}
+details{margin-top:1rem}
+summary{cursor:pointer;color:#86e5b3}
+#saved div{display:flex;align-items:center;justify-content:space-between;gap:.8rem;margin-top:.5rem}
+#saved span{overflow-wrap:anywhere;min-width:0}
+#saved button{font-size:.9rem;width:auto;padding:0 .8rem;color:#ffb198}
+.details,.actions{display:flex;gap:.8rem;flex-wrap:wrap}
+.details label{flex:1 1 10rem}
+dialog small{line-height:1.5}
+.actions{justify-content:flex-end;margin-top:1.2rem}
+#save{background:#86e5b3;color:#0d2318}
+@media(max-width:600px){
+  #source{flex-basis:100%}
+  #pause{flex:1}
+  dialog{width:calc(100vw - 4.25rem)}
+}
 </style></head>
 <body><header><h1>Coral Birdcam</h1><output id="status">Connecting…</output></header>
 <div id="diagnostic" role="alert" hidden></div>
 <img id="feed" src="/stream.mjpg" alt="Live camera feed">
-<footer><span id="weather"></span><span id="backend"></span></footer>
+<div id="placeholder" role="status" aria-label="Stream paused — select a camera or tap Resume" hidden><strong>Stream paused</strong><small>Select a camera or tap Resume</small></div>
+<footer><span id="weather"></span><span id="backend"></span><span id="privacy" aria-live="polite"></span></footer>
 <div class="controls">
   <div class="camera">
-    <select id="source" aria-label="Camera or YouTube video" disabled><option>Loading streams…</option></select>
+    <select id="source" aria-label="Camera or stream" disabled><option>Loading streams…</option></select>
+    <button id="pause" disabled>⏸ Pause</button>
+    <button id="add" aria-label="Add Camera or Stream" title="Add Camera or Stream">＋</button>
+    <button id="remove" title="Delete saved camera" hidden>Delete</button>
     <button id="reload" title="Reload live bird streams" aria-label="Reload live bird streams" disabled>↻</button>
     <a id="open" title="Open on YouTube" aria-label="Open on YouTube" target="_blank" rel="noopener noreferrer" hidden>
       <svg width="20" height="20" viewBox="0 0 20 20" style="vertical-align:middle" aria-hidden="true">
@@ -77,12 +112,43 @@ button,a{flex:none;width:42px;text-align:center;line-height:38px;font-size:1.3re
   </div>
 </div>
 <small id="notice" role="status"></small>
+<dialog id="add-camera" aria-labelledby="camera-title">
+  <form id="camera-form" autocomplete="off">
+    <h2 id="camera-title">Add Camera or Stream</h2>
+    <label>Source mode
+      <select id="mode">
+        <option value="auto">Auto</option>
+        <option value="direct">Direct Camera (RTSP / MJPEG / HLS / MP4)</option>
+        <option value="web">Web Stream (yt-dlp)</option>
+      </select>
+    </label>
+    <label>Camera or stream URL
+      <input id="camera-url" type="text" required maxlength="1600" spellcheck="false" autocapitalize="off"
+        placeholder="rtsp://192.168.x.x:554/stream, http://100.x.y.z:8080/video, or stream URL">
+    </label>
+    <div class="details">
+      <label>Label (optional)<input id="label" maxlength="100" placeholder="Garden RTSP"></label>
+      <label>City (optional)<input id="city" maxlength="100" placeholder="For local weather"></label>
+    </div>
+    <small>Saved on this server. Camera passwords are hidden from viewers.</small>
+    <details id="manage" hidden>
+      <summary>Manage saved cameras</summary>
+      <div id="saved"></div>
+    </details>
+    <small id="policy">Only connect cameras, files, or streams you own or are authorized to process under applicable Terms of Service and privacy laws. Person privacy-blurring is active by default.</small>
+    <div class="actions">
+      <button id="cancel" type="button">Cancel</button>
+      <button id="save" type="submit">Save &amp; connect</button>
+    </div>
+  </form>
+</dialog>
 <script>
 const byId = id => document.getElementById(id);
 const select = byId('source'), reload = byId('reload'), link = byId('open'), feed = byId('feed');
 const classMode = byId('class-mode'), confidence = byId('confidence'), species = byId('species'), tiles = byId('tiles');
 const youtube = /^https:\/\/(www\.)?youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}$/;
-const notice = byId('notice');
+const notice = byId('notice'), pause = byId('pause'), remove = byId('remove');
+let paused = false;
 let current, listKey, switching = false, generation = 0, timer, reconnectTimer;
 let previousError = '', errorUntil = 0;
 function showError(message){
@@ -106,25 +172,62 @@ function selectPreset(control, label, value){
 }
 
 function render(state){
-  const key = JSON.stringify(state.streams);
+  const active = state.streams[0];
+  const selected = state.source_id ? 'id:' + state.source_id : state.source;
+  const key = JSON.stringify([active, state.custom_sources, state.local_files, state.demos, selected]);
   if(listKey !== key){
     listKey = key;
     select.replaceChildren();
-    for(const s of state.streams){
-      const title = s.title.replace(/^(?:\s*🔴\uFE0F?\s*)+/u, '');
-      const label = (s.is_live ? '🔴 ' : '') + title + (s.channel ? ' — ' + s.channel : '');
-      const option = new Option(label, s.url);
-      option.dataset.city = s.city;
-      select.add(option);
+    function group(name){
+      const section = document.createElement('optgroup');
+      section.label = name;
+      select.append(section);
+      return section;
     }
-    select.add(new Option('＋ Custom YouTube URL…', 'custom'));
-    select.add(new Option('↻ Reload live bird streams…', 'reload'));
+    function title(s){
+      return (s.is_live ? '🔴 ' : '') + s.title.replace(/^(?:\s*🔴\uFE0F?\s*)+/u, '') +
+        (s.channel ? ' — ' + s.channel : '');
+    }
+    const mine = group('My Cameras & Streams');
+    if(!state.source_id && !state.local_files.includes(state.source) &&
+       !state.demos.some(s => s.url === state.source)){
+      const option = new Option(title(active), state.source);
+      option.disabled = true;
+      mine.append(option);
+    }
+    byId('manage').hidden = !state.custom_sources.length;
+    byId('saved').replaceChildren();
+    for(const camera of state.custom_sources){
+      const name = camera.id === state.source_id && camera.label === camera.masked_url ?
+        title(active) : camera.label;
+      mine.append(new Option(name, 'id:' + camera.id));
+      const row = document.createElement('div'), saved = document.createElement('span');
+      saved.textContent = name;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = 'Delete';
+      button.onclick = () => deleteCamera(camera.id);
+      row.append(saved, button);
+      byId('saved').append(row);
+    }
+    mine.append(new Option('＋ Add Camera or Stream…', 'add'));
+    if(state.local_files.length){
+      const local = group('Local Video Files (media/)');
+      for(const path of state.local_files) local.append(new Option(path.slice(6), path));
+    }
+    const demos = group('Public Demo Streams');
+    for(const s of state.demos) demos.append(new Option(title(s), s.url));
   }
-  if(!state.switching) select.value = state.source;
+  if(!state.switching) select.value = selected;
+  paused = state.paused;
+  pause.textContent = paused ? '▶ Resume' : '⏸ Pause';
+  remove.hidden = !state.source_id;
+  byId('privacy').textContent = 'Privacy Blur: ' + (state.privacy_blur ? 'ON' : 'OFF');
+  byId('privacy').classList.toggle('off', !state.privacy_blur);
   link.hidden = !youtube.test(state.source);
   if(!link.hidden) link.href = state.source;
-  if(!state.switching && (switching || (current && current !== state.source))) reconnect();
-  current = state.source;
+  if(!state.switching && (switching || (current && current !== selected))) reconnect();
+  current = selected;
   switching = state.switching;
   selectPreset(confidence, 'Conf', state.confidence);
   selectPreset(species, 'Species', state.species_threshold);
@@ -135,7 +238,8 @@ function render(state){
   classMode.value = state.class_mode;
   tiles.value = state.tile_mode;
   select.disabled = classMode.disabled = confidence.disabled = tiles.disabled = switching;
-  reload.disabled = switching || state.discovering;
+  pause.disabled = remove.disabled = byId('add').disabled = switching;
+  reload.disabled = paused || switching || state.discovering;
   if(state.error && state.error !== previousError) showError(state.error);
   previousError = state.error;
   if(Date.now() >= errorUntil){
@@ -148,21 +252,22 @@ async function refresh(action, body){
   clearTimeout(timer);
   const request = ++generation;
   if(action){
+    pause.disabled = remove.disabled = byId('add').disabled = true;
     select.disabled = reload.disabled = classMode.disabled = confidence.disabled = species.disabled = tiles.disabled = true;
     switching = action === 'source';
     if(switching) previousError = '';
     errorUntil = 0;
     notice.classList.remove('error');
     notice.textContent = action === 'settings' ? 'Updating settings…' :
-      switching ? 'Switching camera…' : 'Finding live streams…';
+      switching ? 'Switching camera…' : action === 'streams/refresh' ? 'Finding live streams…' : 'Updating…';
   }
   let submitted = false;
   try {
     const options = {cache:'no-store', signal:AbortSignal.timeout(action ? 16000 : 5000)};
     if(action){
-      options.method = 'POST';
+      options.method = action.startsWith('sources/') ? 'DELETE' : 'POST';
       options.headers = {'Content-Type':'application/json'};
-      options.body = JSON.stringify(body || {});
+      if(options.method === 'POST') options.body = JSON.stringify(body || {});
     }
     const response = await fetch('/api/' + (action || 'streams'), options);
     const state = await response.json();
@@ -183,8 +288,11 @@ async function refresh(action, body){
     diagnostic.hidden = switching || !health.stream_error_hint;
     const hint = diagnostic.hidden ? '' : health.stream_error_hint;
     if(diagnostic.textContent !== hint) diagnostic.textContent = hint;
-    byId('status').textContent = switching ? 'Switching camera…' : blocked ? 'YouTube blocked' : health.status;
-    byId('weather').textContent = !switching && health.source === current ? health.weather || '' : '';
+    feed.hidden = paused || health.paused;
+    byId('placeholder').hidden = !feed.hidden;
+    byId('status').textContent = switching ? 'Switching camera…' : blocked ? 'Paused · YouTube sign-in' :
+      health.paused ? 'Paused' : health.status;
+    byId('weather').textContent = !switching && health.source === state.source ? health.weather || '' : '';
     const load = Number.isFinite(health.tpu_load_pct) ? ' · TPU ' + health.tpu_load_pct.toFixed(0) + '%' : '';
     byId('backend').textContent = (health.backend || '') + load;
   } catch {
@@ -194,7 +302,7 @@ async function refresh(action, body){
     }
   } finally {
     if(request === generation){
-      timer = setTimeout(refresh, switching ? 500 : 2000);
+      timer = setTimeout(refresh, switching || action === 'pause' ? 350 : 2000);
     }
   }
 }
@@ -205,18 +313,35 @@ species.onchange = () => refresh('settings', species.value === 'off'
   : {species_enabled:true, species_threshold:Number(species.value)});
 tiles.onchange = () => refresh('settings', {tile_mode:tiles.value});
 reload.onclick = () => refresh('streams/refresh');
+pause.onclick = () => refresh('pause', {paused:!paused});
+const dialog = byId('add-camera'), form = byId('camera-form');
+byId('add').onclick = () => {
+  dialog.showModal();
+  byId('camera-url').focus();
+};
+byId('cancel').onclick = () => dialog.close();
+dialog.onclose = () => form.reset();
+form.onsubmit = event => {
+  event.preventDefault();
+  const body = {url:byId('camera-url').value.trim(), source_mode:byId('mode').value,
+                label:byId('label').value.trim(), city:byId('city').value.trim()};
+  dialog.close();
+  form.reset();
+  refresh('source', body);
+};
+function deleteCamera(id){
+  if(window.confirm('Remove this saved camera for all viewers? Current playback will continue until paused or switched.')){
+    refresh('sources/' + id);
+  }
+}
+remove.onclick = () => { if(current.startsWith('id:')) deleteCamera(current.slice(3)); };
 select.onchange = () => {
-  if(select.value === 'reload'){
+  const value = select.value;
+  if(value === 'add'){
     select.value = current;
-    reload.click();
-  } else if(select.value === 'custom'){
-    select.value = current;
-    const url = window.prompt('YouTube video or live stream URL (watch, youtu.be or /live/)')?.trim();
-    if(!url) return;
-    const city = window.prompt('City for the weather display (optional)')?.trim() || '';
-    refresh('source', {url, city});
+    byId('add').click();
   } else {
-    refresh('source', {url:select.value, city:select.selectedOptions[0].dataset.city});
+    refresh('source', value.startsWith('id:') ? {source_id:value.slice(3)} : {url:value});
   }
 };
 refresh();

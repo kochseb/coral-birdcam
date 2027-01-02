@@ -16,6 +16,11 @@ from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
+
+from scripts.runtime_support import ytdlp_environment
+
 DATA = ROOT / "data"
 PID_FILE = DATA / "birdcam.pid"
 LOG = DATA / "birdcam_service.log"
@@ -271,6 +276,7 @@ def start(args: argparse.Namespace, extra: list[str]) -> int:
         )
         if WINDOWS:
             (DATA / "birdcam.stop").unlink(missing_ok=True)
+        env, _ = ytdlp_environment()
         with LOG.open("ab") as log:
             child = subprocess.Popen(
                 cmd,
@@ -279,7 +285,7 @@ def start(args: argparse.Namespace, extra: list[str]) -> int:
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 env={
-                    **os.environ,
+                    **env,
                     "PYTHONUNBUFFERED": "1",
                     "PYTHONIOENCODING": "utf-8",
                     "BIRDCAM_SERVICE": "1",

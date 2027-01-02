@@ -25,7 +25,8 @@ Use `--json` for structured checks. The doctor does not install dependencies or 
 
 The default base URL is `http://127.0.0.1:8080`. Use JSON for POST requests.
 - `GET /health.json` reports status, FPS, active backends, TPU load, `stream_error_kind` and `stream_error_hint`.
-- `POST /api/source` accepts a public YouTube `url` and optional `city`. Poll `GET /api/streams` for completion.
+- `POST /api/source` accepts a validated `url` or `source_id`. Keep raw camera URLs in the private store only.
+- `POST /api/pause` takes a `paused` boolean. Never retry a bot block automatically.
 - `POST /api/settings` accepts `class_mode`, `confidence`, `tile_mode`, `species_enabled` and `species_threshold`.
 - `GET /api/session.csv` exports confirmed sightings. The in-memory session ends on restart.
 

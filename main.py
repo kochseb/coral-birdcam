@@ -71,6 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
     cookies = parser.add_mutually_exclusive_group()
     cookies.add_argument("--cookies-file", help="Netscape cookie file for YouTube")
     cookies.add_argument("--cookies-from-browser", help="Import YouTube cookies via yt-dlp, e.g. firefox")
+    parser.add_argument("--source-mode", choices=("auto", "direct", "web"), default="auto")
     parser.add_argument(
         "--source", default=None, help="RTSP URL, YouTube/HTTP URL, file path, webcam index, or 'synthetic'"
     )
@@ -146,17 +147,23 @@ def _service_shutdown() -> None:
 
 
 def main() -> None:
+    args = build_parser().parse_args()
+    source_uri = _resolve_source(args.source)
+    # FFmpeg can cache its log level at import. Dashboard cameras may acquire
+    # credentials long after startup, so silence the unredactable native channel.
+    if args.output == "mjpeg" or "@" in source_uri:
+        os.environ["OPENCV_FFMPEG_LOGLEVEL"] = "-8"
+        os.environ["OPENCV_LOG_LEVEL"] = "SILENT"
+
     from birdcam.classifier import DEFAULT_LABELS, BirdSpeciesClassifier
     from birdcam.detector import BirdDetector
     from birdcam.pipeline import BirdcamPipeline
     from birdcam.sources import VideoSource, configure_ffmpeg_logging
 
-    args = build_parser().parse_args()
     if args.cookies_file or args.cookies_from_browser:
         os.environ["YTDLP_COOKIES_FILE"] = args.cookies_file or ""
         os.environ["YTDLP_COOKIES_BROWSER"] = args.cookies_from_browser or ""
 
-    source_uri = _resolve_source(args.source)
     configure_ffmpeg_logging(source_uri, args.verbose_ffmpeg)
     _bootstrap_models(args)
     model_path = _resolve_model_path(args.model)
@@ -177,7 +184,7 @@ def main() -> None:
             detector.delegate,
             detector.tpu_lock,
         )
-    video_source = VideoSource(source_uri)
+    video_source = VideoSource(source_uri, source_mode=args.source_mode)
     pipeline = BirdcamPipeline(
         source=video_source,
         detector=detector,
@@ -189,7 +196,7 @@ def main() -> None:
         species_threshold=args.species_threshold,
         privacy_threshold=args.privacy_threshold,
         snapshot_threshold=float(os.getenv("SNAPSHOT_THRESHOLD", "0.5")),
-        enable_privacy_blur=os.getenv("ENABLE_PRIVACY_BLUR", "false").lower() == "true",
+        enable_privacy_blur=os.getenv("ENABLE_PRIVACY_BLUR", "true").lower() == "true",
         enable_hud=os.getenv("ENABLE_HUD", "true").lower() == "true",
         enable_audio=os.getenv("ENABLE_AUDIO", "false").lower() == "true",
         youtube_stream_key=os.getenv("YOUTUBE_STREAM_KEY"),

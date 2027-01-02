@@ -77,13 +77,26 @@ def resolve_ytdlp_command() -> list[str]:
 def ytdlp_environment() -> tuple[dict[str, str], str | None]:
     """Find a JS runtime in the same PATH the detached child will inherit."""
     env = os.environ.copy()
-    deno_bin = Path.home() / ".deno" / "bin"
-    path = env.get("PATH", "")
-    if deno_bin.is_dir() and deno_bin not in map(Path, path.split(os.pathsep)):
-        path = str(deno_bin) + (os.pathsep + path if path else "")
-        env["PATH"] = path
-    runtime = next((name for name in ("deno", "node") if shutil.which(name, path=path)), None)
-    return env, runtime
+    homes = [Path.home()]
+    if env.get("USERPROFILE"):
+        homes.append(Path(env["USERPROFILE"]))
+    entries = env.get("PATH", "").split(os.pathsep)
+    for home in homes:
+        directory = home / ".deno" / "bin"
+        if directory.is_dir() and directory not in map(Path, entries):
+            entries.insert(0, str(directory))
+    env["PATH"] = os.pathsep.join(entries)
+    deno = shutil.which("deno", path=env["PATH"])
+    if not deno:
+        # Some Windows service environments omit PATHEXT or the user PATH.
+        for home in homes:
+            candidate = home / ".deno" / "bin" / ("deno.exe" if os.name == "nt" else "deno")
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                deno = str(candidate)
+                break
+    if deno:
+        return env, f"deno:{Path(deno).absolute()}"
+    return env, "node" if shutil.which("node", path=env["PATH"]) else None
 
 
 def youtube_cookie_args() -> list[str]:
@@ -105,7 +118,7 @@ def youtube_cookie_args() -> list[str]:
 
 def ytdlp_options(*, youtube: bool = True) -> tuple[list[str], dict[str, str]]:
     env, runtime = ytdlp_environment()
-    args = ["--js-runtimes", "node"] if runtime == "node" else []
+    args = ["--js-runtimes", runtime] if runtime else []
     if youtube:
         args += youtube_cookie_args()
     return args, env

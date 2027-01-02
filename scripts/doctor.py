@@ -94,7 +94,7 @@ def video_checks() -> list[dict]:
     env, runtime = ytdlp_environment()
     try:
         cmd = resolve_ytdlp_command()
-        js_args = ["--js-runtimes", "node"] if runtime == "node" else []
+        js_args = ["--js-runtimes", runtime] if runtime else []
         result = subprocess.run(
             [*cmd, "--ignore-config", "--no-cache-dir", *js_args, "--version"],
             capture_output=True,
@@ -130,7 +130,7 @@ def probe_youtube() -> dict:
     except (ImportError, OSError) as exc:
         return check("FAIL", "YouTube probe", str(exc), "python -m pip install -r requirements.txt")
     try:
-        resolve_stream_url(PRESETS[0].url)
+        resolve_stream_url(PRESETS[0].url, {})
     except StreamResolutionError as exc:
         return check("FAIL", "YouTube probe", exc.kind, exc.hint)
     return check("OK", "YouTube probe", f"Resolved {PRESETS[0].title}")

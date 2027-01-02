@@ -62,6 +62,7 @@ from birdcam.sources import (
     redact_source_url,
     resolve_stream_url,
     resolve_ytdlp_command,
+    validate_dashboard_source,
 )
 from birdcam.tracking import Track, Tracker, _spatial_match
 from birdcam.weather import Weather, wmo_label
@@ -278,7 +279,7 @@ def test_missing_model_and_mock_status(tmp_path):
 
 @pytest.mark.parametrize("protocol", ["rtsp", "rtsps", "http", "https"])
 def test_redaction(protocol):
-    assert redact_source_url(f"{protocol}://user:p%40ss@host:554/a") == f"{protocol}://host:554/a"
+    assert redact_source_url(f"{protocol}://user:p%40ss@host:554/a") == f"{protocol}://***@host:554/a"
 
 
 def test_privacy_threshold_and_canonical_labels(tmp_path):
@@ -505,15 +506,15 @@ def test_heartbeat_redacted_rotation(tmp_path, monkeypatch):
         file.truncate(10 * 1024**2)
     assert pipeline.run(4) == 4
     assert (tmp_path / "detections.jsonl.1").exists()
-    assert json.loads(path.read_text())["source"] == "rtsp://camera/live"
+    assert json.loads(path.read_text())["source"] == "rtsp://***@camera/live"
     monkeypatch.setattr(mcp_server, "DATA_DIR", str(tmp_path))
     status = mcp_server.get_tpu_health()
-    assert status["source"] == "rtsp://camera/live"
+    assert status["source"] == "rtsp://***@camera/live"
     assert status["bird_count"] == status["active_tracks"] == 1
     assert not status["ready"] and status["backend"] == "mock"
 
 
-def test_reconnect_and_refresh(monkeypatch, caplog):
+def test_reconnect_and_refresh(monkeypatch, caplog, public_dns):
     now = [0.0]
     monkeypatch.setattr("birdcam.sources.time.monotonic", lambda: now[0])
     sleep = Mock()
@@ -523,7 +524,7 @@ def test_reconnect_and_refresh(monkeypatch, caplog):
     cap = Mock()
     cap.read.side_effect = [(True, 1), (True, 2), (False, None), (False, None), (False, None)]
     monkeypatch.setattr(cv2, "VideoCapture", lambda *_: cap)
-    source = VideoSource("https://user:secret@example.com/live.m3u8", max_backoff=2)
+    source = VideoSource("https://example.com/watch", max_backoff=2)
     assert source.get_frame() == 1
     now[0] = 14401
     assert source.get_frame() == 2
@@ -534,7 +535,7 @@ def test_reconnect_and_refresh(monkeypatch, caplog):
     assert "secret" not in caplog.text and "reconnecting" in caplog.text
 
 
-def test_ffmpeg_options_and_overrides(monkeypatch):
+def test_ffmpeg_options_and_overrides(monkeypatch, public_dns):
     options = "OPENCV_FFMPEG_CAPTURE_OPTIONS"
     level = "OPENCV_FFMPEG_LOGLEVEL"
     for name in (options, level, "OPENCV_LOG_LEVEL"):
@@ -550,14 +551,14 @@ def test_ffmpeg_options_and_overrides(monkeypatch):
         return Mock()
 
     monkeypatch.setattr(cv2, "VideoCapture", capture)
-    VideoSource("https://example.org/camera").release()
+    VideoSource("https://example.org/camera", source_mode="direct").release()
     assert opened[-1][0] == cv2.CAP_FFMPEG and opened[-1][2] == "8"
     parsed = dict(pair.split(";") for pair in opened[-1][1].split("|"))
     assert parsed["http_persistent"] == "0" and parsed["reconnect"] == "1"
     assert setter.called and options not in os.environ
     monkeypatch.setenv(options, "timeout;123")
     monkeypatch.setenv(level, "48")
-    VideoSource("https://example.org/custom").release()
+    VideoSource("https://example.org/custom", source_mode="direct").release()
     assert opened[-1][1:] == ("timeout;123", "48")
 
 
@@ -818,7 +819,7 @@ def test_dashboard_api_offline(monkeypatch, tmp_path):
     server = Mock()
     monkeypatch.setattr("birdcam.pipeline.DashboardHTTPServer", server)
     monkeypatch.setattr("birdcam.discovery.discover_streams", lambda: list(PRESETS))
-    registry = StreamRegistry("rtsp://user:secret@camera/live", "Berlin")
+    registry = StreamRegistry("rtsp://user:secret@camera/live", "Berlin", data_dir=tmp_path)
     start = Mock()
     monkeypatch.setattr(registry, "refresh", start)
     detector = BirdDetector(mock=True, confidence_threshold=0.33)
@@ -827,7 +828,7 @@ def test_dashboard_api_offline(monkeypatch, tmp_path):
     )
     mjpeg = MJPEGServer(registry, pipeline.settings, pipeline.metrics)
     mjpeg.update_health(pipeline._health("live"))
-    start.assert_called_once_with(background=True)
+    start.assert_not_called()
     monkeypatch.delattr(registry, "refresh")
     request = dashboard_client(server)
 
@@ -937,7 +938,7 @@ def test_pipeline_hot_switch_and_rollback(tmp_path, monkeypatch, failure):
     monkeypatch.setattr("birdcam.pipeline.Weather", weather)
     assert pipeline.streams.request_switch(PRESETS[1].url)
     assert pipeline.run(max_frames=1) == 1
-    factory.assert_called_once_with(PRESETS[1].url)
+    factory.assert_called_once_with(PRESETS[1].url, source_mode="auto")
     assert old.release.called and candidate.release.called
     assert list(pipeline.tracker.tracks) == [2] and pipeline.hud.bird_count == 0
     state = pipeline.streams.state()
@@ -958,7 +959,7 @@ def test_unknown_camera_clears_weather(tmp_path, monkeypatch):
     pipeline.weather = old_weather
     camera = VideoSource("synthetic")
     camera.youtube_info = {"title": "Clouds", "channel": "Weather", "is_live": True}
-    monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url: camera)
+    monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url, **kw: camera)
     pipeline.streams.request_switch(WATCH_URL + "01234567890")
     pipeline._switch_source(pipeline.streams.pending)
     old_weather.close.assert_called_once()
@@ -1234,7 +1235,7 @@ def test_inflight_species_never_crosses_pause_or_source(tmp_path, monkeypatch, r
             assert pipeline._health("live")["species_backend"] == "disabled"
             pipeline.settings({"species_enabled": True})
         else:
-            monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url: VideoSource("synthetic"))
+            monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url, **kw: VideoSource("synthetic"))
             monkeypatch.setattr("birdcam.pipeline.Weather", Mock())
             pipeline._switch_source(PRESETS[0])
         finish.set()
@@ -1278,7 +1279,7 @@ def test_last_species_hud_and_hot_switch(monkeypatch, tmp_path):
     frame = np.full((480, 1280, 3), 160, np.uint8)
     put = Mock(wraps=cv2.putText)
     monkeypatch.setattr(cv2, "putText", put)
-    monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url: VideoSource("synthetic"))
+    monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url, **kw: VideoSource("synthetic"))
     monkeypatch.setattr("birdcam.pipeline.Weather", Mock())
     pipeline._mjpeg = Mock()
 
@@ -1368,7 +1369,7 @@ def test_session_csv_download_and_enrichment(tmp_path, monkeypatch):
     row, = download()
     assert row["timestamp_utc"] == first["timestamp_utc"]
     assert float(row["species_confidence"]) == pytest.approx(0.60) and row["det_confidence"] == "0.94"
-    monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url: VideoSource("synthetic"))
+    monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url, **kw: VideoSource("synthetic"))
     pipeline._switch_source(PRESETS[0])
     detect(0.8)
     detect(0.8)
@@ -1501,10 +1502,10 @@ def test_late_species_updates_expired_sighting_without_labeling_bear(tmp_path, m
     "https://m.youtube.com/watch?v=EdDdTrahHjI",
     "https://youtube.com/live/EdDdTrahHjI#t=50",
 ])
-def test_youtube_paste_normalization(url):
+def test_youtube_paste_normalization(url, tmp_path):
     expected = WATCH_URL + "EdDdTrahHjI"
     assert normalize_youtube_url(url) == expected
-    registry = StreamRegistry("synthetic", "")
+    registry = StreamRegistry("synthetic", "", data_dir=tmp_path)
     assert registry.request_switch(url, "Katmai")
     assert registry.pending.url == expected and registry.pending.city == "Katmai"
 
@@ -1524,18 +1525,17 @@ def test_youtube_paste_normalization(url):
     "https://youtube.com/live/EdDdTrahHjI/extra",
     "https://youtu.be/EdDdTrahHjI!",
     "https://youtu.be/EdDdTrahHjIx",
-    "https://example.com/watch?v=EdDdTrahHjI",
     "file:///tmp/EdDdTrahHjI",
 ])
-def test_youtube_rejects_unsafe_pastes(url):
+def test_youtube_rejects_unsafe_pastes(url, tmp_path):
     assert normalize_youtube_url(url) is None
-    registry = StreamRegistry("synthetic", "")
+    registry = StreamRegistry("synthetic", "", data_dir=tmp_path)
     with pytest.raises(ValueError):
         registry.request_switch(url)
     assert registry.pending is None
 
 
-def test_youtube_h264_selection_and_startup_metadata(monkeypatch, tmp_path):
+def test_youtube_h264_selection_and_startup_metadata(monkeypatch, tmp_path, public_dns):
     info = {"title": "🔴 🔴 Brooks Falls", "channel": "Katmai", "is_live": False}
     proc = Mock(return_value=Mock(stderr="", stdout=(
         "notice\nfile:///tmp/ignored\n  https://cdn.example/first.mp4  \nhttps://cdn.example/audio\n"
@@ -1580,7 +1580,7 @@ def test_custom_youtube_oembed_background_and_stale_results(monkeypatch, tmp_pat
 
     fetch = Mock(side_effect=get)
     monkeypatch.setattr("birdcam.discovery.requests.get", fetch)
-    monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url: VideoSource("synthetic"))
+    monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url, **kw: VideoSource("synthetic"))
     monkeypatch.setattr("birdcam.pipeline.Weather", Mock())
     pipeline = pipeline_for(tmp_path, BirdDetector(mock=True), output_mode="mjpeg")
     registry = pipeline.streams
@@ -1649,41 +1649,30 @@ def blocked_youtube(tmp_path, monkeypatch):
     return run
 
 
-def test_youtube_bot_fallback_and_recovery(blocked_youtube, monkeypatch, caplog):
-    run = blocked_youtube
-    sleep = Mock()
-    monkeypatch.setattr("birdcam.sources.time.sleep", sleep)
+@pytest.fixture
+def public_dns(monkeypatch):
+    answers = [(2, 1, 6, "", ("8.8.8.8", 0))]
+    monkeypatch.setattr("birdcam.sources.socket.getaddrinfo", Mock(return_value=answers))
+
+
+def test_youtube_bot_pause_and_manual_retry(blocked_youtube, monkeypatch, caplog, public_dns):
     source = VideoSource(PRESETS[0].url)
-    assert run.call_count == 2
-    first, second = [call.args[0] for call in run.call_args_list]
-    assert "--extractor-args" not in first
-    assert second == first[:-3] + [
-        "--extractor-args", "youtube:player_client=ios,mweb,web_embedded", *first[-3:]
-    ]
-    assert run.call_args.kwargs["capture_output"]
-    for delay in (30, 60, 120, 300, 300):
+    for _ in range(8):
         assert source.get_frame() is None
         assert source.last_stream_error_kind == "youtube_bot_block"
-        sleep.assert_called_with(delay)
-    assert run.call_count == 10 and "secret-diagnostic" not in caplog.text
-
+    blocked_youtube.assert_called_once()
+    assert "--extractor-args" not in blocked_youtube.call_args.args[0]
+    assert "secret-diagnostic" not in caplog.text
+    for field in ("yt-dlp=", "js_runtime=", "cookies_present=False", "kind=youtube_bot_block"):
+        assert field in caplog.text
     cap = Mock()
     cap.read.return_value = (True, 123)
     monkeypatch.setattr("birdcam.sources._open_network_capture", lambda url: cap)
-    blocked = run.side_effect
-    run.side_effect = [blocked, subprocess.CompletedProcess([], 0, "https://cdn.example/", "")]
+    blocked_youtube.side_effect = None
+    blocked_youtube.return_value = subprocess.CompletedProcess([], 0, "https://cdn.example/", "")
+    source.resume()
     assert source.get_frame() == 123 and source.last_stream_error_kind is None
-    source.release()
-    run.side_effect = blocked
-    assert source.get_frame() is None
-    sleep.assert_called_with(30)
-
-
-def test_failed_alternate_client_preserves_bot_cooldown(blocked_youtube):
-    blocked_youtube.side_effect = [blocked_youtube.side_effect, subprocess.TimeoutExpired("yt-dlp", 15)]
-    with pytest.raises(StreamResolutionError) as error:
-        resolve_stream_url(PRESETS[0].url)
-    assert error.value.kind == "youtube_bot_block" and blocked_youtube.call_count == 2
+    assert blocked_youtube.call_count == 2
 
 
 def test_youtube_block_health_and_interruptible_switch(blocked_youtube, tmp_path, monkeypatch):
@@ -1699,26 +1688,27 @@ def test_youtube_block_health_and_interruptible_switch(blocked_youtube, tmp_path
     monkeypatch.setattr(registry, "refresh", Mock())
     real_wait = registry.switch_event.wait
 
-    def switch_during_backoff(interval):
+    def switch_during_pause(interval):
         request = dashboard_client(server)
         health = request("GET", "/health.json")[1]
         disk = json.loads(pipeline.status_path.read_text())
         for report in (health, disk):
             assert report["stream_error_kind"] == "youtube_bot_block"
-            assert "data/cookies.txt" in report["stream_error_hint"]
+            assert report["status"] == "paused_on_error" and report["paused"]
+            assert "Resume" in report["stream_error_hint"]
             assert "secret-diagnostic" not in str(report)
-        assert camera.retry_delay == 30
+        assert camera.retry_delay == 0
         assert request("POST", "/api/source", {"url": PRESETS[1].url})[0] == 202
         assert request("GET", "/health.json")[1]["stream_error_kind"] is None
         return real_wait(0)
 
-    wait = Mock(side_effect=switch_during_backoff)
+    wait = Mock(side_effect=switch_during_pause)
     monkeypatch.setattr(registry.switch_event, "wait", wait)
-    monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url: VideoSource("synthetic"))
+    monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url, **kw: VideoSource("synthetic"))
     assert pipeline.run(max_frames=1) == 1
     wait.assert_called_once()
-    assert not registry.switch_event.is_set() and blocked_youtube.call_count == 2
-    assert camera.retry_delay == 0 and camera.last_stream_error_kind is None
+    assert not registry.switch_event.is_set() and blocked_youtube.call_count == 1
+    assert pipeline.source.last_stream_error_kind is None
     assert json.loads(pipeline.status_path.read_text())["stream_error_hint"] == ""
 
 
@@ -1759,8 +1749,10 @@ def test_youtube_service_path_and_cookies(blocked_youtube, tmp_path, monkeypatch
     for call in run.call_args_list:
         assert call.kwargs["env"]["PATH"].split(os.pathsep) == [str(deno_bin), str(tmp_path)]
         args = call.args[0]
-        assert args[1:3] == ["--cookies", str(cookies)]
-        assert "--js-runtimes" not in args and "--extractor-args" not in args
+        assert args[3:5] == ["--cookies", str(cookies)]
+        binary = "deno.exe" if os.name == "nt" else "deno"
+        assert args[1:3] == ["--js-runtimes", "deno:" + str(deno_bin / binary)]
+        assert "--extractor-args" not in args
 
     deno_bin.rename(tmp_path / "disabled")
     cookies.write_text("")
@@ -1802,3 +1794,189 @@ def test_doctor_youtube_offline(blocked_youtube):
     assert 'pip install -U --pre "yt-dlp[default]"' in warning["fix"]
     assert checks["YouTube cookies"]["status"] == "INFO"
     assert blocked_youtube.call_count == 1 and "--version" in blocked_youtube.call_args.args[0]
+
+
+@pytest.mark.parametrize("url", [
+    "rtsp://192.168.3.2:554/live", "rtsps://10.12.0.3/main", "http://100.64.5.1:8080/video",
+    "http://172.29.2.3/axis-cgi/mjpg/video.cgi", "https://192.168.4.4/stream?resolution=high",
+    "http://192.168.5.1/live.M3U8?key=a", "https://10.0.0.1/first.mp4", "http://10.0.0.9/camfeed",
+])
+def test_direct_camera_routing(url, monkeypatch):
+    resolver = Mock(side_effect=AssertionError("unexpected yt-dlp call"))
+    monkeypatch.setattr("birdcam.sources.subprocess.run", resolver)
+    monkeypatch.setattr("requests.sessions.Session.request", Mock(side_effect=AssertionError("HTTP probe")))
+    capture = Mock()
+    monkeypatch.setattr("birdcam.sources._open_network_capture", capture)
+    source = VideoSource(validate_dashboard_source(url))
+    capture.assert_called_once_with(url)
+    source.release()
+    resolver.assert_not_called()
+
+
+def test_web_mode_and_direct_override(monkeypatch, public_dns):
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, "https://cdn.example/a.mp4", ""))
+    monkeypatch.setattr("birdcam.sources.subprocess.run", run)
+    capture = Mock()
+    monkeypatch.setattr("birdcam.sources._open_network_capture", capture)
+    url = "https://example.com/watch?v=EdDdTrahHjI"
+    assert normalize_youtube_url(url) is None
+    VideoSource(validate_dashboard_source(url), source_mode="direct").release()
+    run.assert_not_called()
+    capture.assert_called_once_with(url)
+    VideoSource(url, source_mode="web").release()
+    run.assert_called_once()
+    assert run.call_args.args[0][-1] == url
+    capture.assert_called_with("https://cdn.example/a.mp4")
+
+
+@pytest.mark.parametrize("url", [
+    "../clip.mp4", "media/../clip.mp4", "media/sub/clip.mp4", "media/..\\clip.mp4", "media/clip.mp4:evil",
+    "/tmp/file.mp4", "file:///tmp/clip.mp4", "data:text/html,test", "javascript:alert(1)", "ftp://cam/foo",
+    "http://localhost:9000/video", "rtsp://127.0.0.1/video", "http://127.12.3.4/video",
+    "https://[::1]/stream", "rtsp://[::ffff:127.0.0.1]/stream", "http://0.0.0.0",
+    "http://169.254.169.254/latest/meta-data", "http://metadata.google.internal./",
+    "http://10.0.0.1@127.0.0.1/video", "http://127.0.0.1\\@10.0.0.1/video",
+])
+def test_bad_camera_sources(url, tmp_path):
+    registry = StreamRegistry("synthetic", "", data_dir=tmp_path)
+    with pytest.raises(ValueError):
+        registry.request_switch(url)
+    assert registry.pending is None and not (tmp_path / "custom_sources.json").exists()
+
+
+def test_dns_rejects_mixed_answers_and_local_symlinks(tmp_path, monkeypatch):
+    monkeypatch.setattr("birdcam.sources.socket.getaddrinfo", Mock(return_value=[
+        (2, 1, 6, "", ("10.0.0.1", 0)), (2, 1, 6, "", ("169.254.169.254", 0))
+    ]))
+    with pytest.raises(ValueError):
+        validate_dashboard_source("http://camera.example/video")
+    media = tmp_path / "media"
+    media.mkdir()
+    monkeypatch.setattr("birdcam.sources.MEDIA_DIR", media)
+    (tmp_path / "outside.mp4").touch()
+    try:
+        (media / "alias.mp4").symlink_to(tmp_path / "outside.mp4")
+    except OSError:
+        pytest.skip("Symlink creation unavailable")
+    with pytest.raises(ValueError):
+        validate_dashboard_source("media/alias.mp4")
+    assert StreamRegistry("synthetic", "", data_dir=tmp_path).state()["local_files"] == []
+
+
+def test_local_dashboard_loop_and_headless_eof(tmp_path, monkeypatch):
+    media = tmp_path / "media"
+    media.mkdir()
+    monkeypatch.setattr("birdcam.sources.MEDIA_DIR", media)
+    (media / "sample.mp4").touch()
+    (media / "readme.txt").touch()
+    monkeypatch.setattr("birdcam.sources.subprocess.run", Mock(side_effect=AssertionError("yt-dlp")))
+    cap = Mock()
+    cap.read.side_effect = [(True, 1), (False, None), (True, 2), (False, None)]
+    capture = Mock(return_value=cap)
+    monkeypatch.setattr(cv2, "VideoCapture", capture)
+    pipeline = pipeline_for(tmp_path, BirdDetector(mock=True), output_mode="mjpeg")
+    assert pipeline.streams.state()["local_files"] == ["media/sample.mp4"]
+    assert pipeline.streams.request_switch("media/sample.mp4")
+    assert pipeline._switch_source(pipeline.streams.pending) == 1
+    capture.assert_called_once_with(str(media / "sample.mp4"))
+    assert pipeline.source.get_frame() == 2 and not pipeline.source.eof
+    cap.set.assert_called_once_with(cv2.CAP_PROP_POS_FRAMES, 0)
+    plain = VideoSource("media/sample.mp4")
+    assert plain.get_frame() is None and plain.eof
+
+
+def test_custom_camera_store_http_redaction_and_delete(tmp_path, monkeypatch, caplog):
+    server = Mock()
+    monkeypatch.setattr("birdcam.pipeline.DashboardHTTPServer", server)
+    cap = Mock()
+    cap.read.return_value = (True, np.zeros((320, 480, 3), np.uint8))
+    capture = Mock(return_value=cap)
+    monkeypatch.setattr("birdcam.sources._open_network_capture", capture)
+    pipeline = pipeline_for(tmp_path, BirdDetector(mock=True), output_mode="mjpeg", city_name="")
+    pipeline._init_output(320, 180, 30)
+    request = dashboard_client(server)
+    url = "rtsp://viewer:private-password@192.168.5.2:554/main"
+    masked = "rtsp://***@192.168.5.2:554/main"
+    caplog.set_level(logging.INFO)
+    code, state = request("POST", "/api/source", {"url": url, "label": "Garden", "source_mode": "direct"})
+    assert code == 202 and "private-password" not in str(state)
+    frame = pipeline._switch_source(pipeline.streams.pending)
+    capture.assert_called_once_with(url)
+    for _ in range(3):
+        pipeline.process_frame(frame)
+    pipeline._mjpeg.update_health(pipeline._heartbeat("live"))
+    state = request("GET", "/api/streams")[1]
+    key = state["source_id"]
+    assert state["custom_sources"] == [
+        {"id": key, "label": "Garden", "masked_url": masked, "city": "", "source_mode": "direct"}
+    ]
+    assert state["privacy_blur"] is True
+    health = request("GET", "/health.json")[1]
+    assert health["source"] == state["source"] == masked
+    for value in (str(state), str(health), caplog.text, pipeline.status_path.read_text(),
+                  (tmp_path / "detections.jsonl").read_text(), pipeline.session.csv_bytes().decode()):
+        assert "viewer:private-password" not in value and masked in value
+    store = tmp_path / "custom_sources.json"
+    assert json.loads(store.read_text())[0]["raw_url"] == url
+    if os.name == "posix":
+        assert store.stat().st_mode & 0o077 == 0
+    restored = StreamRegistry("synthetic", "", data_dir=tmp_path)
+    assert restored.state()["custom_sources"] == state["custom_sources"]
+    assert request("POST", "/api/source", {"source_id": key})[0] == 202
+    assert pipeline.streams.pending.url == url
+    pipeline._switch_source(pipeline.streams.pending)
+    assert request("DELETE", "/api/sources/" + key)[0] == 200
+    assert json.loads(store.read_text()) == []
+    assert request("POST", "/api/source", {"source_id": key})[0] == 400
+    pipeline._mjpeg.release()
+
+
+def test_pause_resume_releases_capture_and_idles(tmp_path, monkeypatch):
+    server = Mock()
+    monkeypatch.setattr("birdcam.pipeline.DashboardHTTPServer", server)
+    cap = Mock()
+    cap.get.return_value = 0
+    cap.read.return_value = (True, np.zeros((240, 320, 3), np.uint8))
+    capture = Mock(return_value=cap)
+    monkeypatch.setattr("birdcam.sources._open_network_capture", capture)
+    camera = VideoSource("http://100.70.0.5/video")
+    pipeline = BirdcamPipeline(camera, BirdDetector(mock=True), output_mode="mjpeg", city_name="",
+                               data_dir=tmp_path, snapshots_dir=tmp_path / "shots")
+    original_init = pipeline._init_output
+    pipeline.metrics.record_tpu(50)
+
+    def start_paused(*args):
+        original_init(*args)
+        request = dashboard_client(server)
+        assert request("POST", "/api/pause", {"paused": "true"})[0] == 400
+        assert request("POST", "/api/pause", {"paused": True})[0] == 202
+
+    def resume(interval):
+        request = dashboard_client(server)
+        health = request("GET", "/health.json")[1]
+        assert health["paused"] and health["status"] == "paused"
+        assert health["tpu_load_pct"] == health["fps"] == 0
+        assert pipeline._mjpeg._latest_jpeg
+        cap.release.assert_called_once()
+        cap.read.assert_not_called()
+        assert request("POST", "/api/pause", {"paused": False})[0] == 202
+        return True
+
+    monkeypatch.setattr(pipeline, "_init_output", start_paused)
+    monkeypatch.setattr(pipeline.streams.switch_event, "wait", resume)
+    assert pipeline.run(1) == 1
+    assert capture.call_count == 2 and cap.read.call_count == 1
+
+
+def test_doctor_and_camera_use_identical_resolver_arguments(blocked_youtube, tmp_path):
+    # The subprocess is fully mocked. The online CLI option is never executed here.
+    deno = tmp_path / ".deno" / "bin" / ("deno.exe" if os.name == "nt" else "deno")
+    deno.parent.mkdir(parents=True)
+    deno.touch()
+    deno.chmod(0o755)
+    camera = VideoSource(PRESETS[0].url)
+    first = blocked_youtube.call_args
+    assert camera.last_stream_error_kind == "youtube_bot_block"
+    assert f"deno:{deno}" in first.args[0]
+    assert doctor.probe_youtube()["detail"] == "youtube_bot_block"
+    assert blocked_youtube.call_args == first

@@ -1,6 +1,8 @@
 # coral-birdcam
 
-Zweistufige Vogelerkennung für Windows und Linux mit Coral EdgeTPU oder CPU. SSD oder YOLO erkennt Vögel, ein optionales iNaturalist-Modell bestimmt die Art. Die Klassifikation läuft in einem Worker-Thread mit höchstens zwei wartenden Bildausschnitten.
+Coral Birdcam verarbeitet Bilder lokal auf der CPU oder einer Coral EdgeTPU. Als Quellen eignen sich RTSP- und IP-Kameras im Heimnetz, ein Smartphone als IP-Kamera über Tailscale oder MP4-Aufnahmen einer Wildkamera. SSD MobileNet V2 COCO erkennt Objekte. Für Vögel kann ein iNaturalist-Modell die Art bestimmen. Für autorisierte öffentliche Streams steht optional `yt-dlp` zur Verfügung.
+
+Only connect cameras, files, or streams you own or are authorized to process under applicable Terms of Service and privacy laws. Person privacy-blurring is active by default.
 
 ## Quickstart
 
@@ -29,7 +31,7 @@ python3.12 -m venv .venv
 
 Auf einem **Intel-Mac** den zweiten Befehl durch `.venv/bin/python -m pip install tensorflow==2.16.2 "opencv-python-headless<4.12" python-dotenv requests "yt-dlp[default]"` ersetzen. Das installiert die Kamera mit dem TFLite-Interpreter von TensorFlow. Auf Apple Silicon die regulären drei Befehle mit nativem ARM64-Python verwenden.
 
-Unter <http://127.0.0.1:8080/> sollte sich ein Punkt bewegen. Im Kameramenü einen YouTube-Stream auswählen. Mit Strg+C den Test beenden, bevor ein anderer Prozess denselben Port verwendet.
+Unter <http://127.0.0.1:8080/> sollte sich ein Punkt bewegen. Über ＋ eine eigene Kamera hinzufügen oder ein Video in `media/` ablegen und im Menü auswählen. Mit Strg+C den Test beenden, bevor ein anderer Prozess denselben Port verwendet.
 
 **Eigene Quellen** · In den folgenden Beispielen steht `python` für `.\.venv\Scripts\python.exe` unter Windows bzw. `.venv/bin/python` unter Linux und macOS.
 
@@ -37,8 +39,12 @@ Unter <http://127.0.0.1:8080/> sollte sich ein Punkt bewegen. Im Kameramenü ein
 # Lokale MP4-Datei bis zum Dateiende auswerten
 python main.py --device cpu --species-device cpu --source "clip.mp4" --output headless
 
-# Öffentlichen YouTube-Stream im Dashboard öffnen
-python main.py --device cpu --species-device cpu --source "https://www.youtube.com/watch?v=x10vL6_47Dw" --output mjpeg
+# Eigene Kamera im LAN oder per Tailscale (Beispieladressen ersetzen)
+python main.py --device cpu --source "rtsp://192.168.1.20:554/stream" --output mjpeg
+python main.py --device cpu --source "http://100.64.5.2:8080/video" --output mjpeg
+
+# Optionaler autorisierter Webstream
+python main.py --device cpu --source "https://www.youtube.com/watch?v=x10vL6_47Dw" --output mjpeg
 ```
 
 Im Headless-Betrieb stehen das letzte Bild in `data/latest_annotated.jpg` und bestätigte Sichtungen in `data/detections.jsonl`. Für den Offline-Betrieb vorab `python scripts/download_models.py --cpu-only` ausführen und beim Start `--no-auto-download` ergänzen. Auch bei `--mock-detector`, explizitem `--model` oder benutzerdefinierten Modell- und Labelpfaden lädt Birdcam keine Standarddateien nach. Für eigene CPU-Modelle die normale `.tflite`-Datei wählen. Dateien mit der Endung `_edgetpu.tflite` benötigen den Coral.
@@ -59,7 +65,7 @@ py -3.9 -m venv .venv-tpu
 
 .\.venv\Scripts\python.exe scripts\download_models.py
 .\.venv-tpu\Scripts\python.exe scripts\doctor.py
-.\scripts\birdcam_ctl.ps1 start --device auto --source "https://www.youtube.com/watch?v=x10vL6_47Dw"
+.\scripts\birdcam_ctl.ps1 start --device auto --source synthetic
 .\scripts\birdcam_ctl.ps1 status
 .\.venv\Scripts\python.exe scripts\tpu_top.py --once
 ```
@@ -76,7 +82,7 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 python scripts/download_models.py
 python scripts/doctor.py
-python scripts/birdcam_ctl.py start --device auto --source "https://www.youtube.com/watch?v=x10vL6_47Dw"
+python scripts/birdcam_ctl.py start --device auto --source synthetic
 python scripts/birdcam_ctl.py status
 python scripts/tpu_top.py --once
 ```
@@ -87,6 +93,34 @@ Vor dem Dienststart sollte der Doctor `Coral EdgeTPU ready` melden. Danach unter
 
 Das Artmodell `inat_bird` in Stufe 2 unterscheidet 964 Vogelarten aus iNaturalist. Es hilft, Aufnahmen nach Aktivität und möglichen Arten vorzusortieren. Für Wettervergleiche die Sitzungs-CSV vor dem Neustart exportieren und UTC-Zeit und Ort mit externen Wetterdaten verknüpfen. Die CSV enthält keine Wetterreihe. Seltene Arten und unsichere Vorhersagen am Originalmaterial prüfen. Eine Spur kann denselben Vogel bei einer späteren Rückkehr erneut zählen.
 
+## Kameras und lokale Videos
+
+Über **＋ Add Camera or Stream** eine Kamera mit URL, optionalem Namen und Ort hinzufügen. Für das Wetter wird der Ort an Open-Meteo gesendet. Ohne Ortsangabe entfällt die Wetterabfrage bei eigenen Kameras. Über **Pause** schließt Birdcam die Quelle und stoppt die Inferenz. Der HTTP-Dienst bleibt erreichbar. **Resume** öffnet die Quelle erneut. Die Steuerung gilt für alle verbundenen Geräte.
+
+- **My Cameras & Streams** zeigt gespeicherte Kameras auf jedem Gerät. **Delete** entfernt den gespeicherten Eintrag. Zum Beenden der Wiedergabe zusätzlich pausieren oder die Quelle wechseln.
+- **Local Video Files (media/)** erscheint, sobald Dateien direkt in `media/` liegen. Erlaubt sind MP4, MKV, MOV und AVI. Unterordner, absolute Pfade und symbolische Links sind im Dashboard gesperrt. Das Dashboard wiederholt Videos am Dateiende. Im Headless-Betrieb endet die Verarbeitung nach einem Durchlauf.
+- **Public Demo Streams** bietet optionale Beispiele. Nur ↻ startet die Suche nach weiteren YouTube-Kameras. Für eigene YouTube-Links funktionieren `watch?v=`, `/live/` und `youtu.be/`.
+
+`--source-mode auto` öffnet RTSP(S), lokale Videos, direkte Medienadressen und übliche Kameraendpunkte wie `/video` mit OpenCV. Bei einem ungewöhnlichen Kamerapfad `--source-mode direct` wählen. Für externe Webseiten verwendet Birdcam in `auto` oder `web` optional yt-dlp. Direkte Medien haben immer Vorrang.
+
+### Zugriff schützen
+
+Die Datei `data/custom_sources.json` enthält die vollständigen Kamera-URLs **einschließlich Zugangsdaten im Klartext**. Nur dem Dienstkonto Lesezugriff geben, auch auf Sicherungen. Git ignoriert die Datei und eigene Videos. Im Dashboard, Status und Export erscheint beispielsweise `rtsp://***@192.168.1.20/stream`. Keine Passwörter oder Zugriffstoken in Namen, Pfade, URL-Parameter oder Kommandozeilen eintragen.
+
+Die API prüft Zieladressen und DNS-Antworten auf Loopback, Link-Local und Metadatenadressen. Kameras im LAN und im Tailscale-Netz sind erlaubt. Die Prüfung umfasst keine nachgelagerten Weiterleitungen oder Verweise in externen Wiedergabelisten. Nur vertrauenswürdige Quellen verwenden. Das Dashboard hat keine Anmeldung. Für Fernzugriff eine geschützte Verbindung und Firewall-Regeln verwenden. Jeder mit Zugriff kann Kameras sehen, hinzufügen, wechseln oder löschen.
+
+### Lokale HTTP-API
+
+JSON mit `Content-Type: application/json` senden. `GET /api/streams` liefert gespeicherte Einträge in `custom_sources`, lokale Dateinamen in `local_files` und öffentliche Beispiele in `demos`. Bei einem Wechsel `switching` und `error` prüfen.
+
+| Aktion | Methode und Pfad | JSON |
+| --- | --- | --- |
+| Kamera speichern und öffnen | `POST /api/source` | `{"url":"http://100.64.5.2:8080/video","label":"Pixel Cam","source_mode":"direct"}` |
+| Gespeicherte Kamera wählen | `POST /api/source` | `{"source_id":"<id>"}` |
+| Video wählen | `POST /api/source` | `{"url":"media/sample.mp4"}` |
+| Pausieren oder fortsetzen | `POST /api/pause` | `{"paused":true}` oder `{"paused":false}` |
+| Kamera entfernen | `DELETE /api/sources/<id>` | — |
+
 ## Diagnose und Hintergrunddienst
 
 `python scripts/doctor.py` prüft die aktive Python-Umgebung, Interpreter und Delegate, Modell- und Labeldateien, OpenCV mit FFmpeg, yt-dlp und Port 8080. Die Diagnose installiert und startet nichts. Für einen anderen Port `--port 8181` ergänzen. `--json` liefert maschinenlesbare Ergebnisse. Der Exitcode ist 1 bei `FAIL`, sonst 0. Ein fehlender Coral ist für CPU-Nutzer nur eine Warnung. Auf Windows die Diagnose mit der Python-Datei der gewünschten Umgebung starten, zum Beispiel `.\.venv-tpu\Scripts\python.exe scripts\doctor.py`.
@@ -95,7 +129,7 @@ Der Controller benötigt nur die Python-Standardbibliothek. Er wählt für `auto
 
 ```bash
 python scripts/birdcam_ctl.py status
-python scripts/birdcam_ctl.py start --source "https://www.youtube.com/watch?v=x10vL6_47Dw"
+python scripts/birdcam_ctl.py start --source "media/sample.mp4"
 python scripts/birdcam_ctl.py restart --device cpu --species-device cpu
 python scripts/birdcam_ctl.py restart --pull
 python scripts/birdcam_ctl.py stop
@@ -109,26 +143,26 @@ python scripts/birdcam_ctl.py remove-startup
 - Unter Linux und macOS prüft der Controller die PID aus `data/birdcam.pid` und die Kommandozeile dieser Installation. Manuell gestartete Kameras mit Strg+C beenden. `restart --pull` ruft auf allen Systemen vor dem Stoppen `git pull --ff-only` auf, sofern der Arbeitsbaum sauber ist.
 - Der Windows-Autostart legt `CoralBirdcam.lnk` im persönlichen Autostartordner an und wartet nach der Anmeldung 20 Sekunden. Linux verwendet `~/.config/systemd/user/coral-birdcam.service`. Fehlt eine aktive Benutzersitzung, die Aktivierung nach der Anmeldung mit `systemctl --user daemon-reload` und `systemctl --user enable coral-birdcam.service` nachholen. `remove-startup` entfernt den automatischen Start. Ein laufender Dienst lässt sich separat mit `stop` beenden.
 
-### YouTube Live auf Windows, Linux und macOS
+### Optionaler YouTube-Zugriff auf Windows, Linux und macOS
 
 `python scripts/doctor.py` prüft lokal, ob yt-dlp Deno oder Node.js findet und ob Cookies konfiguriert sind. Erst `python scripts/doctor.py --probe-youtube` testet eine Livekamera online. Der Test löst die Medienadresse auf, ohne sie auszugeben.
 
-1. Deno in Windows PowerShell mit `irm https://deno.land/install.ps1 | iex` installieren. Unter Linux und macOS `curl -fsSL https://deno.land/install.sh | sh` verwenden. Der Dienst findet Deno auch in `~/.deno/bin`. Fehlt Deno, verwendet Birdcam verfügbares Node.js.
+1. Deno in Windows PowerShell mit `irm https://deno.land/install.ps1 | iex` installieren. Unter Linux und macOS `curl -fsSL https://deno.land/install.sh | sh` verwenden. Dienst und Doctor ergänzen `~/.deno/bin` im Suchpfad und übergeben den vollständigen Pfad mit `--js-runtimes deno:<Pfad>`. Fehlt Deno, verwendet Birdcam verfügbares Node.js.
 2. In der yt-dlp-Umgebung (auf Windows in `.venv`) mit `pip install -U --pre "yt-dlp[default]"` die aktuelle Vorabversion samt JavaScript-Komponenten installieren.
 3. Bei Bedarf eigene YouTube-Cookies im Netscape-Format als `data/cookies.txt` speichern. Birdcam verwendet die Datei automatisch, wenn sie nicht leer ist. Alternativ in `.env` entweder `YTDLP_COOKIES_FILE` oder `YTDLP_COOKIES_BROWSER=firefox` setzen. Bei `main.py` und `scripts/birdcam_ctl.py` haben `--cookies-file PFAD` bzw. `--cookies-from-browser firefox` Vorrang. Cookies wie Passwörter schützen und nur vertrauenswürdigen Nutzern Zugriff auf das Dashboard geben.
 
-Bei einer anonymen Bot-Prüfung versucht Birdcam einmal andere YouTube-Player. Bleibt die Sperre bestehen, wartet die Kamera 30, 60, 120 und danach jeweils 300 Sekunden. Ein manueller Kamerawechsel oder ein erfolgreich gelesenes Bild setzt die Wartezeit zurück. `/health.json` und `data/runtime_status.json` zeigen die Ursache in `stream_error_kind` und einen Lösungshinweis in `stream_error_hint`.
+Bei einer YouTube-Anmeldeaufforderung stoppt Birdcam alle automatischen Verbindungsversuche. `/health.json` und `data/runtime_status.json` melden `paused_on_error`, `stream_error_kind: youtube_bot_block` und einen Hinweis. Erst **Resume** oder die Auswahl einer anderen Quelle startet die Wiedergabe erneut. Ohne Dashboard endet der Prozess bei einer Sperre.
 
 ## Betrieb
 
-- `--source` akzeptiert Webcam-Index, Bild, Video, RTSP(S), YouTube, Twitch, HLS oder `synthetic`. Lokale Dateien enden am Dateiende. Ohne Quelle startet die synthetische Kamera.
+- `--source` akzeptiert Webcam-Index, Bild, Video, RTSP(S), YouTube, Twitch, HLS oder `synthetic`. Ohne Quelle startet die synthetische Kamera.
 - `--output mjpeg` liefert die Live-Ansicht unter <http://127.0.0.1:8080/> und den Status unter `/health.json`. Nur diese Ansicht fragt Open-Meteo mit `--city` oder `CITY_NAME` ab. Für LAN/Tailscale explizit `--host 0.0.0.0` setzen. Beide Server haben keine eingebaute Anmeldung. Zugriff per Firewall begrenzen.
-- Im MJPEG-Menü stehen fünf feste Kameras und Ergebnisse der YouTube-Livesuche. Beim Start und über ↻ sucht `yt-dlp` nach weiteren Streams (mindestens 10 Sekunden Abstand). Über `＋ Custom YouTube URL…` lassen sich öffentliche Livestreams und Aufzeichnungen mit optionaler Stadt öffnen. Das Menü und `--source` erkennen HTTPS-Links mit `watch?v=`, `/live/` oder `youtu.be/` sowie mobile YouTube-Links. Zusatzparameter entfallen beim Öffnen. Das Menü zeigt Titel und Kanal, sobald sie verfügbar sind. Der rote Punkt kennzeichnet Livestreams. Bei einem Fehler verbindet sich die Kamera wieder mit der bisherigen Quelle. Die Wetteranzeige übernimmt beim Wechsel den Ort der gewählten Kamera und entfällt bei unbekanntem Ort.
+- Ein fehlgeschlagener Wechsel stellt die vorige Kamera wieder her. Eine Bot-Prüfung pausiert die gewählte Quelle.
 - Für YouTube bevorzugt `yt-dlp` H.264 bis 720p und liefert die Metadaten beim Auflösen der Video-URL mit. Fehlt bei einem eigenen Link der Titel oder Kanal, fragt das Dashboard im Hintergrund YouTube oEmbed mit drei Sekunden Timeout ab.
-- `YTDLP_BIN` kann direkt auf die ausführbare Datei zeigen. Ohne Vorgabe sucht Birdcam zuerst in der benachbarten `.venv`, dann in der aktiven Umgebung und im Suchpfad. FFmpeg meldet standardmäßig nur fatale Fehler (`OPENCV_FFMPEG_LOGLEVEL=8`). Birdcam protokolliert fehlgeschlagene Verbindungen und erneute Verbindungsversuche weiterhin selbst. `--verbose-ffmpeg` aktiviert zusätzliche Diagnosen. Eigene Werte für `OPENCV_FFMPEG_CAPTURE_OPTIONS` und `OPENCV_FFMPEG_LOGLEVEL` haben Vorrang.
+- `YTDLP_BIN` kann direkt auf die ausführbare Datei zeigen. Ohne Vorgabe sucht Birdcam zuerst in der benachbarten `.venv`, dann in der aktiven Umgebung und im Suchpfad. Bei Fehlern protokolliert Birdcam den Pfad zum Programm, die JavaScript-Laufzeit, den Cookie-Status und die Fehlerart. Im MJPEG-Betrieb und bei Kameras mit Zugangsdaten bleiben native FFmpeg-Logs zum Schutz der Zugangsdaten aus.
 - `--tile-mode auto` verarbeitet auf der EdgeTPU ab 960 Pixel Bildbreite zusätzlich zum Gesamtbild abwechselnd zwei diagonal gegenüberliegende Ausschnitte. Mit `2x2` ist das auch auf der CPU möglich, mit `off` bleibt es beim Gesamtbild. Ab `--confidence 0.28` erscheint sofort ein Rahmen, der nach dem letzten Treffer noch 0,65 Sekunden sichtbar bleibt.
 - `--class-mode birds` zeigt standardmäßig nur Vögel. `wildlife` ergänzt Bär, Katze, Hund, Pferd, Schaf, Rind, Elefant, Zebra und Giraffe. `all` (auch `--draw-all`) berücksichtigt alle COCO-Klassen außer Personen. Vögel erhalten grüne Rahmen und als einzige Klasse eine Artbestimmung. Andere Klassen erscheinen in Bernstein. Personen erhalten in keinem Modus ein Label oder einen Eintrag im Sichtungsprotokoll.
-- `--output headless` aktualisiert `data/latest_annotated.jpg`. Für `window` ist OpenCV mit GUI nötig, für `youtube` FFmpeg und `YOUTUBE_STREAM_KEY`. Einstellungen aus `.env.example` bei Bedarf nach `.env` kopieren. Mit `ENABLE_PRIVACY_BLUR=true` werden erkannte Personen ab `--privacy-threshold 0.55` unabhängig von `--confidence` verpixelt.
+- `--output headless` aktualisiert `data/latest_annotated.jpg`. Für `window` ist OpenCV mit GUI nötig, für `youtube` FFmpeg und `YOUTUBE_STREAM_KEY`. Einstellungen aus `.env.example` bei Bedarf nach `.env` kopieren. Standardmäßig (`ENABLE_PRIVACY_BLUR=true`) werden erkannte Personen ab `--privacy-threshold 0.55` unabhängig von `--confidence` verpixelt.
 - `--species-device auto` versucht zuerst das kompilierte Artmodell auf der EdgeTPU. Bei aktiver TPU-Vogelerkennung teilen sich beide Modelle den Coral und greifen abwechselnd darauf zu. Schlägt das Laden oder die Testinferenz fehl, wechselt die Artbestimmung zum CPU-Modell. Auch `edgetpu` erlaubt diesen Rückfall, `cpu` nutzt ausschließlich die CPU. `--species-model` und `--species-labels` überschreiben die Standarddateien. Ohne Artmodell oder mit `--no-species` bleibt die Vogelerkennung aktiv.
 - Bereits das erste Ergebnis kann am Vogel erscheinen. Danach zählen bis zu fünf Vorhersagen. Hat sich die Track-ID inzwischen geändert, ordnet Birdcam das Ergebnis anhand der überlappenden Boxen zu. Ab `--species-threshold 0.30` (Standard) erscheint die Art, etwa `House Finch 30%`. Ab der halben Schwelle, begrenzt auf 10 bis 15 %, erscheint eine Vermutung wie `bird 95% | White-necked Jacobin? 26%`. Unten rechts zeigt `Last` die letzte Vorhersage ab der Vermutungsgrenze. Ein Kamerawechsel oder `Species Off` löscht diese Anzeige. Nur bestätigte Arten werden als Artbestimmung protokolliert.
 - `data/runtime_status.json` enthält den letzten Betriebsstatus. `data/detections.jsonl` protokolliert Sichtungen ab zwei Treffern innerhalb einer aktiven Spur (auch mit Lücken) und spätere Artbestimmungen einmalig (10 MiB plus eine Sicherung). Für unsichere Erkennungen bleiben die letzten 200 JPEGs in `snapshots/` erhalten.

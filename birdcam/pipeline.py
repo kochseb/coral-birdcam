@@ -30,7 +30,7 @@ from .detector import (
 )
 from .discovery import Stream, StreamRegistry
 from .metrics import InferenceMetrics
-from .sources import STREAM_ERROR_HINTS, VideoSource, redact_source_url
+from .sources import STREAM_ERROR_HINTS, VideoSource, sanitize_url_for_display
 from .tracking import SpeciesWorker, Track, TrackDisplay, Tracker
 from .weather import Weather
 
@@ -348,12 +348,24 @@ class MJPEGServer:
             def _state(self) -> dict:
                 return {**streams.state(), **settings()}
 
+            def do_DELETE(self) -> None:
+                prefix = "/api/sources/"
+                try:
+                    removed = self.path.startswith(prefix) and streams.remove(self.path[len(prefix):])
+                except OSError:
+                    self._json({"error": "Could not update camera storage."}, 500)
+                    return
+                if removed:
+                    self._json(self._state())
+                else:
+                    self._json({"error": "Unknown camera."}, 404)
+
             def do_POST(self) -> None:
                 if self.path == "/api/streams/refresh":
                     accepted = streams.refresh()
                     self._json(self._state(), 200 if accepted else 429)
                     return
-                if self.path not in ("/api/source", "/api/settings"):
+                if self.path not in ("/api/source", "/api/settings", "/api/pause"):
                     self.send_error(404)
                     return
                 if self.headers.get_content_type() != "application/json":
@@ -370,11 +382,22 @@ class MJPEGServer:
                         updated = settings(body)
                         self._json({**streams.state(), **updated})
                         return
-                    accepted = streams.request_switch(body.get("url"), body.get("city", ""))
+                    if self.path == "/api/pause":
+                        accepted = streams.request_pause(body.get("paused"))
+                    else:
+                        accepted = streams.request_switch(
+                            body.get("url"), body.get("city", ""), source_id=body.get("source_id"),
+                            label=body.get("label", ""), source_mode=body.get("source_mode", "auto"),
+                        )
+                except OSError:
+                    self._json({"error": "Could not save camera."}, 500)
+                    return
                 except (ValueError, TypeError, RecursionError, OverflowError):
-                    error = (
-                        "Invalid settings" if self.path == "/api/settings" else "Invalid YouTube source or city"
-                    )
+                    error = {
+                        "/api/settings": "Invalid settings",
+                        "/api/pause": "Expected a paused boolean",
+                        "/api/source": "Invalid camera address, file or source details.",
+                    }[self.path]
                     self._json({"error": error}, 400)
                     return
                 self._json(self._state(), 202 if accepted else 409)
@@ -404,7 +427,9 @@ class MJPEGServer:
                         health = parent._health
                     # The capture thread may be blocked reconnecting. Age out
                     # completed passes even when no new frame arrives.
-                    current = {**health, **settings(), **metrics.snapshot()}
+                    current = {**health, **settings()}
+                    if not health.get("paused"):
+                        current.update(metrics.snapshot())
                     pending = streams.pending is not None
                     if pending:
                         current.update(stream_error_kind=None, stream_error_hint="")
@@ -418,6 +443,7 @@ class MJPEGServer:
                     self.send_header("Pragma", "no-cache")
                     self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                     self.end_headers()
+                    self.wfile.write(b"--frame\r\n")
                     last_seq = -1
                     try:
                         while not parent._stopped:
@@ -435,12 +461,11 @@ class MJPEGServer:
                                 last_seq = parent._frame_seq
                             if jpg is None:
                                 continue
-                            self.wfile.write(b"--frame\r\n")
                             self.send_header("Content-Type", "image/jpeg")
                             self.send_header("Content-Length", str(len(jpg)))
                             self.end_headers()
                             self.wfile.write(jpg)
-                            self.wfile.write(b"\r\n")
+                            self.wfile.write(b"\r\n--frame\r\n")
                     except _DISCONNECTS:
                         return
                 else:
@@ -449,7 +474,6 @@ class MJPEGServer:
         self._server = DashboardHTTPServer((self.host, self.port), Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
-        streams.refresh(background=True)
         logger.info("MJPEG server listening on http://%s:%d", self.host, self.port)
 
     def update_health(self, health):
@@ -495,7 +519,7 @@ class BirdcamPipeline:
         output_mode: str = "headless",
         port: int = 8080,
         snapshot_threshold: float = 0.5,
-        enable_privacy_blur: bool = False,
+        enable_privacy_blur: bool = True,
         enable_hud: bool = True,
         enable_audio: bool = False,
         youtube_stream_key: str | None = None,
@@ -543,15 +567,19 @@ class BirdcamPipeline:
         self.tile_mode = tile_mode
         self._frame_index = 0
         self.streams = (
-            StreamRegistry(source.raw_source, city_name, source.youtube_info) if output_mode == "mjpeg" else None
+            StreamRegistry(
+                source.raw_source, city_name, source.youtube_info, data_dir=Path(data_dir),
+                blocked=source.last_stream_error_kind == "youtube_bot_block", source_mode=source.source_mode,
+            ) if output_mode == "mjpeg" else None
         )
+        self.source.loop = self.streams is not None
         self.city = self.streams.state()["city"] if self.streams else city_name or ""
         self.session = SessionLog()
         self.weather: Weather | None = None
         self._last_status = -float("inf")
         self._last_state = None
         self.status_path = Path(data_dir) / "runtime_status.json"
-        self.safe_source = redact_source_url(source.raw_source)
+        self.safe_source = sanitize_url_for_display(source.raw_source)
 
         os.makedirs(self.data_dir, exist_ok=True)
         os.makedirs(self.snapshots_dir, exist_ok=True)
@@ -567,7 +595,8 @@ class BirdcamPipeline:
             self._mjpeg = MJPEGServer(
                 self.streams, self.settings, self.metrics, host=self.host, port=self.port, session=self.session
             )
-            self._set_weather(self.city)
+            if self.source.last_stream_error_kind != "youtube_bot_block":
+                self._set_weather(self.city)
         elif self.output_mode == "youtube":
             if not self.youtube_stream_key:
                 raise ValueError("YOUTUBE_STREAM_KEY is required for youtube output mode.")
@@ -595,7 +624,6 @@ class BirdcamPipeline:
                 self.worker.reset()
             self.tracker.tracks.clear()
         self._frame_index = 0
-        self.source.reset_backoff()
         if self._mjpeg:
             self._mjpeg.update_health(self._heartbeat("switching"))
         # release() leaves the original VideoSource able to reconnect on its
@@ -603,25 +631,25 @@ class BirdcamPipeline:
         self.source.release()
         candidate = None
         try:
-            candidate = VideoSource(stream.url)
+            candidate = VideoSource(stream.url, source_mode=stream.source_mode)
+            candidate.loop = True
             frame = candidate.get_frame(wait_on_error=False)
-            if frame is None:
+            blocked = candidate.last_stream_error_kind == "youtube_bot_block"
+            if frame is None and not blocked:
                 raise RuntimeError("No decodable frame")
         except (OSError, RuntimeError, ValueError, cv2.error):
             if candidate is not None:
                 candidate.release()
-            logger.warning("Cannot switch to %s, restoring previous source", stream.url)
+            logger.warning("Cannot switch to %s, restoring previous source", sanitize_url_for_display(stream.url))
             kind = candidate.last_stream_error_kind if candidate else None
-            if stream.url == self.source.raw_source and kind == "youtube_bot_block":
-                # A manual retry of the same blocked URL must not retry again on rollback.
-                self.source = candidate
             self.streams.complete(None, hint=STREAM_ERROR_HINTS.get(kind, ""))
             return None
         self.source = candidate
-        self.safe_source = stream.url
+        self.safe_source = sanitize_url_for_display(stream.url)
         self.city = stream.city
-        self._set_weather(self.city)
-        self.streams.complete(stream, candidate.youtube_info)
+        if not blocked:
+            self._set_weather(self.city)
+        self.streams.complete(stream, candidate.youtube_info, blocked=blocked)
         return frame
 
     def settings(self, changes: dict | None = None) -> dict:
@@ -672,15 +700,21 @@ class BirdcamPipeline:
                 "species_ms": active.last_ms if active else 0.0,
                 "tile_mode": self.tile_mode,
                 "class_mode": self.class_mode,
+                "privacy_blur": self.enable_privacy_blur,
             }
 
     def _health(self, status: str) -> dict[str, Any]:
         settings = self.settings()
         top = self.worker.last_top if settings["species_enabled"] else None
-        kind = self.source.last_stream_error_kind if status == "reconnecting" else None
+        paused = status in ("paused", "paused_on_error")
+        kind = self.source.last_stream_error_kind if status in ("reconnecting", "paused_on_error") else None
+        metrics = self.metrics.snapshot()
+        if paused:
+            metrics.update(tpu_load_pct=0.0, tpu_passes_per_sec=0, per_pass_ms=0.0, cpu_species_ms=0.0)
         return {
             **settings,
-            **self.metrics.snapshot(),
+            **metrics,
+            "paused": paused,
             "last_top_species": top[0] if top else None,
             "last_top_species_conf": top[1] if top else None,
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -803,8 +837,26 @@ class BirdcamPipeline:
             self.hud.draw(annotated, last_hit)
         return annotated, result
 
+    def _pause_capture(self, status: str) -> None:
+        self.source.release()
+        self._set_weather("")
+        with self._settings_lock:
+            self.tracker.tracks.clear()
+            if self.worker:
+                self.worker.reset()
+        self._frame_index = 0
+        self.hud.fps = self.hud.tpu_latency = 0.0
+        health = self._heartbeat(status)
+        if self._mjpeg:
+            placeholder = np.full((360, 640, 3), (18, 24, 21), np.uint8)
+            for text, y, scale in (("Stream paused", 172, 1.0), ("Select a camera or tap Resume", 214, 0.6)):
+                width = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)[0][0]
+                cv2.putText(placeholder, text, ((640 - width) // 2, y), cv2.FONT_HERSHEY_SIMPLEX,
+                            scale, (205, 225, 209), 1, cv2.LINE_AA)
+            self._mjpeg.update(placeholder, health)
+
     def _wait_for_retry(self) -> None:
-        # Keep servicing Windows shutdown signals even during a five-minute cooldown.
+        # Keep servicing Windows shutdown signals while reconnecting.
         remaining = self.source.retry_delay
         while remaining > 0:
             interval = min(remaining, 0.5)
@@ -817,14 +869,44 @@ class BirdcamPipeline:
 
     def run(self, max_frames: int | None = None) -> int:
         frames_processed = 0
+        paused = None
         try:
             self._init_output(*self.source.get_dimensions())
             self._prune_snapshots()
             last_time = time.monotonic()
             while max_frames is None or frames_processed < max_frames:
-                pending = self.streams.pending if self.streams else None
-                frame = self._switch_source(pending) if pending else self.source.get_frame(wait_on_error=False)
+                frame_start = time.monotonic()
+                pending, pause = self.streams.control() if self.streams else (None, None)
+                if pending:
+                    frame = self._switch_source(pending)
+                    paused = None
+                    if frame is None:
+                        # Keep a paused or blocked camera paused on rollback.
+                        continue
+                elif pause:
+                    if paused != pause:
+                        self._pause_capture(pause)
+                        paused = pause
+                    elif time.monotonic() - self._last_status >= self.log_interval_sec:
+                        self._mjpeg.update_health(self._heartbeat(pause))
+                    self.streams.switch_event.wait(0.5)
+                    continue
+                else:
+                    if paused:
+                        self.source.resume()
+                        last_time = time.monotonic()
+                        paused = None
+                    frame = self.source.get_frame(wait_on_error=False)
                 if frame is None:
+                    if self.source.last_stream_error_kind == "youtube_bot_block" or (
+                        self.streams and self.source.eof and self.source.last_stream_error_kind
+                    ):
+                        if self.streams:
+                            self.streams.block()
+                            continue
+                        paused = "paused_on_error"
+                        self._pause_capture(paused)
+                        break
                     if self.source.eof:
                         break
                     with self._settings_lock:
@@ -835,6 +917,8 @@ class BirdcamPipeline:
                     self._wait_for_retry()
                     continue
 
+                if self.streams and self.city and not self.weather:
+                    self._set_weather(self.city)
                 annotated, _ = self.process_frame(frame)
                 frames_processed += 1
                 now = time.monotonic()
@@ -847,6 +931,10 @@ class BirdcamPipeline:
                     _atomic_write_jpeg(self.latest_frame_path, annotated)
                 elif self._mjpeg:
                     self._mjpeg.update(annotated, health)
+                    if not self.source.live and not self.source.eof and self.source.cap is not None:
+                        # Pace local video at its recorded frame rate without delaying controls.
+                        fps = self.source.get_dimensions()[2]
+                        self.streams.switch_event.wait(max(0, 1 / fps - (time.monotonic() - frame_start)))
                 elif self.output_mode == "window":
                     cv2.imshow("coral-birdcam", annotated)
                     if cv2.waitKey(1) & 0xFF == ord("q"):
@@ -860,7 +948,8 @@ class BirdcamPipeline:
                 self.worker.close()
             if self.weather:
                 self.weather.close()
-            self._heartbeat("stopped")
+            if self.streams or paused != "paused_on_error":
+                self._heartbeat("stopped")
             self.source.release()
             if self._mjpeg:
                 self._mjpeg.release()

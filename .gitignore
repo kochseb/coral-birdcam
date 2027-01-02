@@ -18,6 +18,8 @@ models/*.txt
 snapshots/*
 !snapshots/.gitkeep
 data/*
+media/*
+!media/.gitkeep
 
 # OS files
 .DS_Store
