@@ -2,63 +2,90 @@
 
 Zweistufige Vogelerkennung für Windows und Linux mit Coral EdgeTPU oder CPU. SSD oder YOLO erkennt Vögel, ein optionales iNaturalist-Modell bestimmt die Art. Die Klassifikation läuft in einem Worker-Thread mit höchstens zwei wartenden Bildausschnitten.
 
-## Schnellstart auf einem CPU-Laptop
+## Quickstart
 
-Python 3.12 und eine Kopie dieses Repositorys genügen. Die Befehle im Projektverzeichnis ausführen. Beim ersten Start holt Birdcam fehlende Standardmodelle und Labels aus [Coral test_data](https://github.com/google-coral/test_data). Ein separater Download ist optional.
+Im Projektverzeichnis beginnen. Für die ersten Bilder genügt [Track A](#track-a). Für einen dauerhaft laufenden Rechner mit Coral-Hardware ist [Track B](#track-b) vorgesehen.
 
-**Windows 11 mit PowerShell**
+<a id="track-a"></a>
+### Track A — Any Laptop/PC/Mac (CPU Mode, No Coral Required)
+
+Python 3.12 installieren und die drei Befehle für das eigene System ausführen. Beim ersten Start holt Birdcam die fehlenden CPU-Modelle und Labels aus [Coral test_data](https://github.com/google-coral/test_data).
+
+**Windows 11 · PowerShell**
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe scripts\birdcam_ctl.py start --device cpu --species-device cpu --source synthetic
-.\.venv\Scripts\python.exe scripts\doctor.py
+.\.venv\Scripts\python.exe main.py --device cpu --species-device cpu --source synthetic --output mjpeg
 ```
 
-**Linux**
+**Linux und macOS · Terminal**
 
 ```bash
 python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-python scripts/birdcam_ctl.py start --device cpu --species-device cpu --source synthetic
-python scripts/doctor.py
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python main.py --device cpu --species-device cpu --source synthetic --output mjpeg
 ```
 
-Das Dashboard unter <http://127.0.0.1:8080/> öffnen. Die Testquelle zeigt einen bewegten Punkt. Im Kameramenü einen öffentlichen Stream auswählen oder beim Start `--source synthetic` durch eine YouTube-URL, eine RTSP-Quelle oder `0` für die Webcam ersetzen. Ohne `--source` verwendet Birdcam die Quelle aus der Umgebung bzw. aus `.env` und sonst die Testquelle.
+Auf einem **Intel-Mac** den zweiten Befehl durch `.venv/bin/python -m pip install tensorflow==2.16.2 "opencv-python-headless<4.12" python-dotenv requests yt-dlp` ersetzen. Das installiert die Kamera mit dem TFLite-Interpreter von TensorFlow. Auf Apple Silicon die regulären drei Befehle mit nativem ARM64-Python verwenden.
 
-**Offline-Betrieb** · Vorab `python scripts/download_models.py` ausführen. Für reine CPU-Installationen genügen `python scripts/download_models.py --cpu-only` und beim Start `--device cpu --species-device cpu`. Mit `--no-auto-download` unterbleibt der Modell-Download. Auch bei `--mock-detector`, explizitem `--model` oder benutzerdefinierten Modell- und Labelpfaden lädt Birdcam keine Standarddateien nach. Bei einem eigenen CPU-Modell die normale `.tflite`-Datei angeben. Dateien mit der Endung `_edgetpu.tflite` benötigen den Coral.
+Unter <http://127.0.0.1:8080/> sollte sich ein Punkt bewegen. Im Kameramenü einen YouTube-Stream auswählen. Mit Strg+C den Test beenden, bevor ein anderer Prozess denselben Port verwendet.
 
-## Installation mit Coral EdgeTPU
+**Eigene Quellen** · In den folgenden Beispielen steht `python` für `.\.venv\Scripts\python.exe` unter Windows bzw. `.venv/bin/python` unter Linux und macOS.
 
-Unter Windows 11 die Coral-Treiber und die Edge TPU Runtime installieren, sodass `edgetpu.dll` im Suchpfad liegt. PowerShell im Projektverzeichnis öffnen. Das Beispiel trennt den Kameraprozess in `.venv-tpu` vom MCP-Server in `.venv`.
+```bash
+# Lokale MP4-Datei bis zum Dateiende auswerten
+python main.py --device cpu --species-device cpu --source "clip.mp4" --output headless
+
+# Öffentlichen YouTube-Stream im Dashboard öffnen
+python main.py --device cpu --species-device cpu --source "https://www.youtube.com/watch?v=x10vL6_47Dw" --output mjpeg
+```
+
+Im Headless-Betrieb stehen das letzte Bild in `data/latest_annotated.jpg` und bestätigte Sichtungen in `data/detections.jsonl`. Für den Offline-Betrieb vorab `python scripts/download_models.py --cpu-only` ausführen und beim Start `--no-auto-download` ergänzen. Auch bei `--mock-detector`, explizitem `--model` oder benutzerdefinierten Modell- und Labelpfaden lädt Birdcam keine Standarddateien nach. Für eigene CPU-Modelle die normale `.tflite`-Datei wählen. Dateien mit der Endung `_edgetpu.tflite` benötigen den Coral.
+
+<a id="track-b"></a>
+### Track B — 24/7 Coral EdgeTPU Host (Windows 11 Dual-Venv / Linux)
+
+**Windows 11 · Zwei Python-Umgebungen**
+
+Für Coral M.2 den PCIe-Treiber und die Edge TPU Runtime installieren. `edgetpu.dll` muss im Suchpfad liegen. Das Windows-Wheel für `tflite-runtime 2.5.0.post1` für CPython 3.9 x64 separat bereitstellen. Im Beispiel liegt es im Ordner `wheels`. Die Kamera verwendet `.venv-tpu` mit Python 3.9, die Werkzeuge und yt-dlp verwenden `.venv` mit Python 3.12.
 
 ```powershell
-# Kamera mit dem Windows-Wheel für Python 3.9 und Coral
-py -3.9 -m venv .venv-tpu
-.\.venv-tpu\Scripts\python.exe -m pip install "numpy<2" "opencv-python-headless<4.12" python-dotenv requests
-# Das passende tflite-runtime 2.5.0.post1 Wheel für CPython 3.9 unter Windows separat installieren.
-
-# Werkzeuge und yt-dlp
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe scripts\download_models.py
-.\.venv-tpu\Scripts\python.exe main.py --source "https://www.youtube.com/watch?v=x10vL6_47Dw" --output mjpeg --species-device auto
+py -3.9 -m venv .venv-tpu
+.\.venv-tpu\Scripts\python.exe -m pip install "numpy<2" "opencv-python-headless<4.12" python-dotenv requests
+.\.venv-tpu\Scripts\python.exe -m pip install --no-index --find-links .\wheels tflite-runtime==2.5.0.post1
 
-# In einem zweiten PowerShell-Fenster
-$env:DEVICE = "cpu"
-.\.venv\Scripts\python.exe mcp_server.py
+.\.venv\Scripts\python.exe scripts\download_models.py
+.\.venv-tpu\Scripts\python.exe scripts\doctor.py
+.\scripts\birdcam_ctl.ps1 start --device auto --source "https://www.youtube.com/watch?v=x10vL6_47Dw"
+.\scripts\birdcam_ctl.ps1 status
+.\.venv\Scripts\python.exe scripts\tpu_top.py --once
 ```
 
-Unter Ubuntu mit Coral wird `libedgetpu.so.1` aus `libedgetpu1-std` benötigt. Für CPU-Betrieb genügt der Download mit `--cpu-only`.
+Falls PowerShell die Ausführung von Skripten blockiert, direkt `.\.venv\Scripts\python.exe scripts\birdcam_ctl.py` mit denselben Argumenten aufrufen.
+
+**Linux · Benutzerkonto mit Coral-Zugriff**
+
+Die Edge TPU Runtime mit `libedgetpu.so.1` installieren, unter Debian oder Ubuntu aus `libedgetpu1-std`. Bei einem PCIe- oder M.2-Modul zusätzlich den Apex-Treiber und die Zugriffsrechte auf `/dev/apex_0` prüfen.
 
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 python scripts/download_models.py
-python main.py --source clip.mp4 --device cpu --species-device cpu
+python scripts/doctor.py
+python scripts/birdcam_ctl.py start --device auto --source "https://www.youtube.com/watch?v=x10vL6_47Dw"
+python scripts/birdcam_ctl.py status
+python scripts/tpu_top.py --once
 ```
+
+Vor dem Dienststart sollte der Doctor `Coral EdgeTPU ready` melden. Danach unter <http://127.0.0.1:8080/health.json> die Felder `backend` und `species_backend` prüfen. Bei TPU-Betrieb enthält das erste Feld `edgetpu` und das zweite lautet `edgetpu`. Für den Monitor im Dauerbetrieb `--once` weglassen. Für den Start bei der Anmeldung die gewünschte Quelle als `SOURCE_URI` in `.env` eintragen und `install-startup --device auto` ausführen. Bei Bedarf den MCP-Server separat in `.venv` mit `DEVICE=cpu` betreiben.
+
+### Hinweis für die Forschung
+
+Das Artmodell `inat_bird` in Stufe 2 unterscheidet 964 Vogelarten aus iNaturalist. Es hilft, Aufnahmen nach Aktivität und möglichen Arten vorzusortieren. Für Wettervergleiche die Sitzungs-CSV vor dem Neustart exportieren und UTC-Zeit und Ort mit externen Wetterdaten verknüpfen. Die CSV enthält keine Wetterreihe. Seltene Arten und unsichere Vorhersagen am Originalmaterial prüfen. Eine Spur kann denselben Vogel bei einer späteren Rückkehr erneut zählen.
 
 ## Diagnose und Hintergrunddienst
 
@@ -78,7 +105,8 @@ python scripts/birdcam_ctl.py remove-startup
 
 - Der Dienst verwendet MJPEG. Bei abweichendem Port bei jeder Aktion dasselbe `--port` angeben. Gewünschte Kamera- und Geräteoptionen bei Neustart und Autostart erneut angeben. Zugangsdaten für private Kameras in der lokalen `.env` aufbewahren. Argumente können in der Prozessliste und im Autostart sichtbar sein.
 - `start` wartet bis zu 15 Sekunden auf `/health.json`. Ein großer Erstdownload kann länger dauern. In diesem Fall später `status` prüfen. Der Controller zeigt bei Startfehlern die letzten 20 Logzeilen aus `data/birdcam_service.log`. Beim Start rotiert eine Datei über 5 MiB nach `.log.old`.
-- Nur ein über `data/birdcam.pid` und die Kommandozeile bestätigter Prozess dieser Installation wird beendet. Eine manuell gestartete Kamera im ursprünglichen Terminal mit Strg+C stoppen. `restart --pull` ruft vor dem Stoppen `git pull --ff-only` auf, sofern der Arbeitsbaum sauber ist.
+- Unter Windows suchen `stop` und `restart` per CIM auch ohne PID-Datei nach Python-Prozessen, die Birdcams `main.py` ausführen. Nach einer kurzen Frist zum regulären Beenden beendet der Controller verbliebene Treffer. Sobald die Prozesse beendet sind und der gewählte Port frei ist, wartet er drei Sekunden, damit `apex.sys` den PCIe-Zugriff freigeben kann. Bleibt der Port belegt, bricht der Neustart ab.
+- Unter Linux und macOS prüft der Controller die PID aus `data/birdcam.pid` und die Kommandozeile dieser Installation. Manuell gestartete Kameras mit Strg+C beenden. `restart --pull` ruft auf allen Systemen vor dem Stoppen `git pull --ff-only` auf, sofern der Arbeitsbaum sauber ist.
 - Der Windows-Autostart legt `CoralBirdcam.lnk` im persönlichen Autostartordner an und wartet nach der Anmeldung 20 Sekunden. Linux verwendet `~/.config/systemd/user/coral-birdcam.service`. Fehlt eine aktive Benutzersitzung, die Aktivierung nach der Anmeldung mit `systemctl --user daemon-reload` und `systemctl --user enable coral-birdcam.service` nachholen. `remove-startup` entfernt den automatischen Start. Ein laufender Dienst lässt sich separat mit `stop` beenden.
 
 ## Betrieb

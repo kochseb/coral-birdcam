@@ -133,13 +133,13 @@ def test_probe_port(monkeypatch, mode):
     factory = Mock(return_value=conn)
     monkeypatch.setattr(ctl, "HTTPConnection", factory)
     assert ctl.probe_port(8080)[0] == ("busy" if mode == "other" else mode)
-    factory.assert_called_once_with("127.0.0.1", 8080, timeout=0.6)
+    factory.assert_called_once_with("127.0.0.1", 8080, timeout=3.0 if ctl.WINDOWS else 0.6)
     conn.close.assert_called_once()
 
 
 def test_service_start_idempotent_rotation_and_stop(service, monkeypatch):
     live = ("birdcam", {"status": "live", "backend": "cpu_tflite"})
-    ctl.probe_port.side_effect = [("free", {}), live, live, live]
+    ctl.probe_port.side_effect = [("free", {}), live, live, live, ("free", {})]
     child = Mock(pid=45678)
     child.poll.return_value = None
     spawn = Mock(return_value=child)
@@ -163,6 +163,8 @@ def test_service_start_idempotent_rotation_and_stop(service, monkeypatch):
     kill = Mock()
     monkeypatch.setattr(ctl.os, "kill", kill)
     monkeypatch.setattr(ctl, "process_state", Mock(side_effect=["ours", "gone"]))
+    monkeypatch.setattr(ctl, "windows_cameras", Mock(side_effect=[{45678: 123}, {}, {}]))
+    monkeypatch.setattr(ctl.time, "sleep", Mock())
     assert ctl.main(["stop"]) == 0
     if not ctl.WINDOWS:
         kill.assert_called_once_with(child.pid, signal.SIGTERM)
@@ -175,7 +177,10 @@ def test_service_refuses_wrong_pid_or_port(service, monkeypatch):
     monkeypatch.setattr(ctl.os, "kill", kill)
     monkeypatch.setattr(ctl.subprocess, "Popen", spawn)
     monkeypatch.setattr(ctl, "process_state", lambda pid: "other")
-    assert ctl.main(["restart"]) == 1
+    with monkeypatch.context() as context:
+        context.setattr(ctl, "WINDOWS", False)
+        with pytest.raises(RuntimeError, match="Refusing"):
+            ctl.stop(8080)
     assert ctl.read_pid() == 45678
     ctl.probe_port.return_value = ("busy", {})
     assert ctl.main(["start"]) == 1
@@ -282,7 +287,7 @@ def test_windows_detached_service_and_graceful_stop(service, monkeypatch):
     monkeypatch.setattr(ctl, "WINDOWS", True)
     monkeypatch.setattr(ctl.subprocess, "CREATE_NEW_PROCESS_GROUP", 512, raising=False)
     monkeypatch.setattr(ctl.subprocess, "DETACHED_PROCESS", 8, raising=False)
-    ctl.probe_port.side_effect = [("free", {}), ("birdcam", {})]
+    ctl.probe_port.side_effect = [("free", {}), ("birdcam", {}), ("free", {})]
     child = Mock(pid=45678)
     child.poll.return_value = None
     spawn = Mock(return_value=child)
@@ -292,6 +297,86 @@ def test_windows_detached_service_and_graceful_stop(service, monkeypatch):
     assert spawn.call_args.kwargs["creationflags"] == 520
     assert spawn.call_args.kwargs["env"]["BIRDCAM_SERVICE"] == "1"
     marker = ctl.DATA / "birdcam.stop"
-    monkeypatch.setattr(ctl, "process_state", lambda pid: "gone" if marker.exists() else "ours")
+    monkeypatch.setattr(ctl, "windows_cameras", lambda: {} if marker.exists() else {45678: 123})
+    sleep = Mock()
+    monkeypatch.setattr(ctl.time, "sleep", sleep)
+    assert spawn.call_args.args[0][:2] == [str(ctl.interpreter("auto")), str(service / "main.py")]
     assert ctl.stop(8080) == 0
     assert not marker.exists() and not ctl.PID_FILE.exists()
+    sleep.assert_called_with(3.0)
+
+
+def test_windows_cim_matches_only_camera_processes(service, monkeypatch):
+    commands = [
+        f'"C:/Python/python.exe" "{service / "main.py"}" --device auto',
+        r'"C:\coral-birdcam\.venv-tpu\Scripts\python.exe" -u .\main.py --source synthetic',
+        r'python.exe "D:\Other Folder\Coral-Birdcam\MAIN.PY" --device cpu',
+        r'python.exe C:\other\main.py --source coral-birdcam',
+        r'python.exe C:\coral-birdcam\scripts\birdcam_ctl.py restart',
+        r'python.exe C:\coral-birdcam\scripts\tpu_top.py',
+        r'python.exe C:\other\not-coral-birdcam\main.py',
+        r'python.exe -c "print(123)" C:\coral-birdcam\main.py',
+        None,
+    ]
+    rows = [
+        {"ProcessId": n, "Started": n * 100, "CommandLine": cmd}
+        for n, cmd in enumerate(commands, start=50100)
+    ]
+    ps = Mock(return_value=json.dumps(rows))
+    monkeypatch.setattr(ctl, "powershell", ps)
+    assert ctl.windows_cameras() == {50100: 5010000, 50101: 5010100, 50102: 5010200}
+    assert "Get-CimInstance Win32_Process" in ps.call_args.args[0]
+    ctl.terminate_windows_camera(50100, 5010000)
+    script = ps.call_args.args[0]
+    assert "ProcessId=50100" in script and "CreationDate.Ticks -eq 5010000" in script
+    assert "-MethodName Terminate" in script
+
+
+@pytest.mark.parametrize("blocked", [None, "process", "port"])
+def test_windows_restart_waits_for_orphans_port_and_driver(service, monkeypatch, blocked):
+    # No PID file. Both a launcher and the interpreter survived an earlier run.
+    import contextlib
+
+    clock = [0.0]
+    events = []
+    remaining = {120: 456, 130: 789}
+
+    def sleep(seconds):
+        clock[0] += seconds
+        if seconds == 3.0:
+            events.append("cooldown")
+
+    def cameras():
+        if remaining or blocked == "process" or clock[0] < 2.5:
+            return remaining.copy() or {130: 789}
+        events.append("exited")
+        return {}
+
+    def terminate(pid, started):
+        assert remaining.pop(pid) == started
+        events.append(f"terminate {pid}")
+
+    def probe(port):
+        assert port == 8123 and "exited" in events
+        if blocked == "port" or clock[0] < 3.5:
+            events.append("busy")
+            return "busy", {}
+        events.append("free")
+        return "free", {}
+
+    monkeypatch.setattr(ctl, "WINDOWS", True)
+    monkeypatch.setattr(ctl, "service_lock", contextlib.nullcontext)
+    monkeypatch.setattr(ctl.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(ctl.time, "sleep", sleep)
+    monkeypatch.setattr(ctl, "windows_cameras", cameras)
+    monkeypatch.setattr(ctl, "terminate_windows_camera", terminate)
+    monkeypatch.setattr(ctl, "probe_port", probe)
+    monkeypatch.setattr(ctl, "start", lambda *_: events.append("start") or 0)
+    assert ctl.main(["restart", "--port", "8123"]) == int(bool(blocked))
+    assert events[:2] == ["terminate 120", "terminate 130"]
+    assert not (ctl.DATA / "birdcam.stop").exists()
+    if blocked:
+        assert "start" not in events and "cooldown" not in events
+    else:
+        assert "busy" in events and events[-3:] == ["free", "cooldown", "start"]
+        assert clock[0] == 6.5

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import ntpath
 import os
 import re
 import signal
@@ -34,7 +35,8 @@ def interpreter(device: str) -> Path:
 
 def probe_port(port: int, timeout: float = 0.6) -> tuple[str, dict]:
     """Only trust a local Birdcam health response. Never follow redirects or proxies."""
-    conn = HTTPConnection("127.0.0.1", port, timeout=timeout)
+    # Windows can take about two seconds to report a refused loopback connection.
+    conn = HTTPConnection("127.0.0.1", port, timeout=max(timeout, 3.0) if WINDOWS else timeout)
     try:
         try:
             conn.connect()
@@ -85,6 +87,82 @@ def powershell(script: str, **values: str) -> str:
     return result.stdout.strip()
 
 
+def windows_camera_command(cmd: str) -> bool:
+    """Identify the camera script, not a controller, monitor or an unrelated main.py."""
+    match = re.match(
+        r'^(?:"([^"]+)"|(\S+))\s+(?:(?:-u|-B|-O|-OO|-E|-s)\s+)*(?:"([^"]+)"|(\S+))(?:\s|$)',
+        cmd.strip(),
+    )
+    if not match:
+        return False
+    exe = ntpath.normcase(ntpath.normpath(match[1] or match[2]))
+    script = ntpath.normcase(ntpath.normpath(match[3] or match[4]))
+    if ntpath.basename(exe) != "python.exe" or ntpath.basename(script) != "main.py":
+        return False
+    root = ntpath.normcase(str(ROOT))
+    if script == "main.py":
+        # A manual launch from the project's virtual environment may use .\main.py.
+        prefix = ntpath.dirname(ntpath.dirname(exe))
+        if ntpath.basename(prefix) not in (".venv", ".venv-tpu"):
+            return False
+        directory = ntpath.dirname(prefix)
+    else:
+        directory = ntpath.dirname(script)
+    return directory == root or ntpath.basename(directory) == "coral-birdcam"
+
+
+def windows_cameras() -> dict[int, int]:
+    """Include the virtualenv launcher and any surviving interpreter it started."""
+    raw = powershell(
+        """$items = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
+        Select-Object ProcessId,CommandLine,@{Name='Started';Expression={$_.CreationDate.Ticks}})
+        ConvertTo-Json -InputObject $items -Compress"""
+    )
+    return {
+        int(item["ProcessId"]): int(item["Started"])
+        for item in json.loads(raw)
+        if item["ProcessId"] != os.getpid() and windows_camera_command(item["CommandLine"] or "")
+    }
+
+
+def terminate_windows_camera(pid: int, started: int) -> None:
+    # Re-check the process identity so a PID reused since enumeration is left alone.
+    powershell(
+        f"""$p = Get-CimInstance Win32_Process -Filter "Name='python.exe' AND ProcessId={pid}"
+        if ($p -and $p.CreationDate.Ticks -eq {started}) {{
+            $result = Invoke-CimMethod -InputObject $p -MethodName Terminate
+            if ($result.ReturnValue -ne 0) {{ throw 'Cannot terminate Birdcam PID {pid}' }}
+        }}"""
+    )
+
+
+def stop_windows(port: int) -> int:
+    marker = DATA / "birdcam.stop"
+    targets = windows_cameras()
+    if targets:
+        marker.touch()
+    try:
+        # Give managed cameras a chance to flush their status and release the device.
+        deadline = time.monotonic() + 2.0
+        while targets and time.monotonic() < deadline:
+            time.sleep(0.25)
+            targets = windows_cameras()
+        for pid, started in targets.items():
+            terminate_windows_camera(pid, started)
+
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if not windows_cameras() and probe_port(port)[0] == "free":
+                PID_FILE.unlink(missing_ok=True)
+                print(f"Birdcam stopped. Port {port} is free. Waiting 3 seconds for apex.sys.")
+                time.sleep(3.0)
+                return 0
+            time.sleep(0.25)
+        raise RuntimeError(f"Birdcam is still running or port {port} is busy. Restart cancelled.")
+    finally:
+        marker.unlink(missing_ok=True)
+
+
 def process_state(pid: int) -> str:
     """Match the actual script argument for this checkout, never arbitrary substrings."""
     expected = ROOT / "main.py"
@@ -95,13 +173,7 @@ def process_state(pid: int) -> str:
         )
         if not cmd:
             return "gone"
-        # This controller always passes the absolute main.py path as argv[1].
-        match = re.match(
-            r'^(?:"[^"]*pythonw?\.exe"|\S*pythonw?\.exe)\s+(?:"([^"]+)"|(\S+))(?:\s|$)', cmd, re.IGNORECASE
-        )
-        if match and (match[1] or match[2]).casefold() == str(expected).casefold():
-            return "ours"
-        return "other"
+        return "ours" if windows_camera_command(cmd) else "other"
     proc = Path("/proc") / str(pid)
     if sys.platform.startswith("linux"):
         try:
@@ -242,6 +314,8 @@ def start(args: argparse.Namespace, extra: list[str]) -> int:
 
 
 def stop(port: int) -> int:
+    if WINDOWS:
+        return stop_windows(port)
     pid = managed_pid()
     if not pid:
         if probe_port(port)[0] == "birdcam":
@@ -250,25 +324,15 @@ def stop(port: int) -> int:
             )
         print("Coral Birdcam is stopped.")
         return 0
-    marker = DATA / "birdcam.stop"
-    if WINDOWS:
-        # A detached Windows process cannot receive console events. The venv
-        # launcher's PID may also differ from the actual interpreter's PID.
-        marker.touch()
-    else:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGTERM)
-    try:
-        deadline = time.monotonic() + 12
-        while time.monotonic() < deadline:
-            if process_state(pid) != "ours":
-                PID_FILE.unlink(missing_ok=True)
-                print(f"Stopped Coral Birdcam (PID {pid}).")
-                return 0
-            time.sleep(0.3)
-    finally:
-        if WINDOWS:
-            marker.unlink(missing_ok=True)
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        if process_state(pid) != "ours":
+            PID_FILE.unlink(missing_ok=True)
+            print(f"Stopped Coral Birdcam (PID {pid}).")
+            return 0
+        time.sleep(0.3)
     raise RuntimeError(f"PID {pid} has not stopped yet. Check {LOG} and retry.")
 
 
