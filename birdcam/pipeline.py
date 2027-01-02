@@ -6,11 +6,13 @@ import json
 import logging
 import math
 import os
+import platform
+import shutil
 import subprocess
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -47,16 +49,20 @@ def _detect_pass(
 
 
 def detect_tiled(
-    detector: BirdDetector, frame: np.ndarray, frame_index: int, metrics: InferenceMetrics | None = None
+    detector: BirdDetector, frame: np.ndarray, frame_index: int, metrics: InferenceMetrics | None = None,
+    tile_mode: str = "2x2",
 ) -> DetectionResult:
-    """Full frame plus alternating diagonals of a 2x2 grid with 20% overlap."""
+    """Run a full pass and one staggered set of overlapping tiles."""
     full = _detect_pass(detector, frame, metrics)
     detections = list(full.detections)
     latency = full.inference_ms
     h, w = frame.shape[:2]
-    tw, th = round(0.6 * w), round(0.6 * h)
-    left, right = (0, w - tw) if frame_index % 2 == 0 else (w - tw, 0)
-    for x, y in ((left, 0), (right, h - th)):
+    size, fraction = (3, 0.42) if tile_mode == "3x3" else (2, 0.6)
+    tw, th = max(1, round(fraction * w)), max(1, round(fraction * h))
+    for row in range(size):
+        col = (row + frame_index) % size
+        x = round(col * (w - tw) / (size - 1))
+        y = round(row * (h - th) / (size - 1))
         result = _detect_pass(detector, frame[y : y + th, x : x + tw], metrics)
         latency += result.inference_ms
         for det in result.detections:
@@ -152,6 +158,74 @@ class SessionLog:
         writer.writerow(self.fields)
         for row in rows:
             writer.writerow(self._cell(row[key]) for key in self.fields)
+        return buffer.getvalue().encode("utf-8")
+
+
+class CountWindow:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        with self.lock:
+            self.started = datetime.now(timezone.utc).isoformat()
+            self.start_time = time.monotonic()
+            self.visits = {}
+            self.groups = set()
+
+    def observe(self, seen, displays):
+        visible = {t.track_id for t in seen if t.hits >= 2 and t.class_label == "bird"}
+        stamp = datetime.now(timezone.utc).isoformat()
+        with self.lock:
+            if len(visible) > 1:
+                self.groups.add(frozenset(visible))
+            for track, display in displays:
+                key = track.track_id
+                if key in visible:
+                    row = self.visits.setdefault(key, [stamp, stamp, "Unclassified bird", 0.0])
+                    row[1] = stamp
+                    if row[2] == "Unclassified bird":
+                        row[3] = max(row[3], track.det_confidence)
+                if key in self.visits and track.class_label == "bird" and display.label != "bird":
+                    row = self.visits[key]
+                    if row[2] == "Unclassified bird" or display.confidence > row[3]:
+                        row[2:] = [display.label, display.confidence]
+
+    def report(self, streams, weather):
+        with self.lock:
+            started = self.started
+            duration = round((time.monotonic() - self.start_time) / 60, 2)
+            visits = {k: tuple(v) for k, v in self.visits.items()}
+            groups = tuple(self.groups)
+        rows = {}
+        for first, last, label, score in visits.values():
+            row = rows.setdefault(label, {
+                "species_label": label, "peak_simultaneous_count": 1, "confirmed_tracks": 0,
+                "max_confidence": 0.0, "first_seen_utc": first, "last_seen_utc": last,
+            })
+            row["confirmed_tracks"] += 1
+            row["last_seen_utc"] = max(last, row["last_seen_utc"])
+            row["max_confidence"] = max(score, row["max_confidence"])
+        for group in groups:
+            for label, count in Counter(visits[k][2] for k in group).items():
+                row = rows[label]
+                row["peak_simultaneous_count"] = max(count, row["peak_simultaneous_count"])
+        return {
+            "session_started_utc": started, "observation_duration_min": duration,
+            **streams.observation_site(), "weather_summary": weather,
+            "species": sorted(rows.values(), key=lambda r: (-r["peak_simultaneous_count"], r["species_label"])),
+        }
+
+    @staticmethod
+    def csv_bytes(report):
+        rows = report.pop("species")
+        fields = ("species_label", "peak_simultaneous_count", "confirmed_tracks", "max_confidence",
+                  "first_seen_utc", "last_seen_utc")
+        buffer = io.StringIO(newline="")
+        writer = csv.writer(buffer)
+        writer.writerow([*fields, *report])
+        for row in rows:
+            writer.writerow(SessionLog._cell(value) for value in [*(row[k] for k in fields), *report.values()])
         return buffer.getvalue().encode("utf-8")
 
 
@@ -310,8 +384,10 @@ class MJPEGServer:
         host: str = "127.0.0.1",
         port: int = 8080,
         session: SessionLog | None = None,
+        science: CountWindow | None = None,
     ) -> None:
         session = session or SessionLog()
+        science = science or CountWindow()
         self.host = host
         self.port = port
         self._cond = threading.Condition()
@@ -361,6 +437,10 @@ class MJPEGServer:
                     self._json({"error": "Unknown camera."}, 404)
 
             def do_POST(self) -> None:
+                if self.path == "/api/citizen-science/reset":
+                    science.reset()
+                    self._json(science.report(streams, parent._health.get("weather", "")))
+                    return
                 if self.path == "/api/streams/refresh":
                     accepted = streams.refresh()
                     self._json(self._state(), 200 if accepted else 429)
@@ -386,7 +466,7 @@ class MJPEGServer:
                         accepted = streams.request_pause(body.get("paused"))
                     else:
                         accepted = streams.request_switch(
-                            body.get("url"), body.get("city", ""), source_id=body.get("source_id"),
+                            body.get("url", body.get("source")), body.get("city", ""), source_id=body.get("source_id"),
                             label=body.get("label", ""), source_mode=body.get("source_mode", "auto"),
                         )
                 except OSError:
@@ -410,12 +490,17 @@ class MJPEGServer:
                     self.send_header("Content-Length", str(len(html)))
                     self.end_headers()
                     self.wfile.write(html)
-                elif self.path == "/api/session.csv":
-                    payload = session.csv_bytes()
+                elif self.path == "/api/citizen-science":
+                    self._json(science.report(streams, parent._health.get("weather", "")))
+                elif self.path in ("/api/session.csv", "/api/citizen-science.csv"):
+                    name = "session" if self.path == "/api/session.csv" else "citizen_science"
+                    payload = session.csv_bytes() if name == "session" else science.csv_bytes(
+                        science.report(streams, parent._health.get("weather", ""))
+                    )
                     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
                     self.send_response(200)
                     self.send_header("Content-Type", "text/csv; charset=utf-8")
-                    self.send_header("Content-Disposition", f'attachment; filename="coral_birdcam_session_{stamp}.csv"')
+                    self.send_header("Content-Disposition", f'attachment; filename="coral_birdcam_{name}_{stamp}.csv"')
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
@@ -575,6 +660,14 @@ class BirdcamPipeline:
         self.source.loop = self.streams is not None
         self.city = self.streams.state()["city"] if self.streams else city_name or ""
         self.session = SessionLog()
+        self.science = CountWindow()
+        self.width = self.height = self.blurred = 0
+        self.stage1 = deque(maxlen=60)
+        self.stream_start = time.monotonic()
+        self.effective_mode = "off"
+        self._storage = {"platform_tag": f"{platform.system()} {platform.machine()}",
+                         "python_version": platform.python_version()}
+        self._next_storage = -float("inf")
         self.weather: Weather | None = None
         self._last_status = -float("inf")
         self._last_state = None
@@ -593,7 +686,8 @@ class BirdcamPipeline:
     def _init_output(self, width: int, height: int, fps: int) -> None:
         if self.output_mode == "mjpeg":
             self._mjpeg = MJPEGServer(
-                self.streams, self.settings, self.metrics, host=self.host, port=self.port, session=self.session
+                self.streams, self.settings, self.metrics, host=self.host, port=self.port,
+                session=self.session, science=self.science,
             )
             if self.source.last_stream_error_kind != "youtube_bot_block":
                 self._set_weather(self.city)
@@ -644,6 +738,10 @@ class BirdcamPipeline:
             kind = candidate.last_stream_error_kind if candidate else None
             self.streams.complete(None, hint=STREAM_ERROR_HINTS.get(kind, ""))
             return None
+        self.stream_start = time.monotonic()
+        self.stage1.clear()
+        self.width = self.height = 0
+        self.effective_mode = "off"
         self.source = candidate
         self.safe_source = sanitize_url_for_display(stream.url)
         self.city = stream.city
@@ -663,7 +761,7 @@ class BirdcamPipeline:
                 if class_mode not in ("birds", "wildlife", "all"):
                     raise ValueError("Invalid class mode")
                 mode = changes.get("tile_mode", self.tile_mode)
-                if mode not in ("auto", "off", "2x2"):
+                if mode not in ("auto", "off", "2x2", "3x3"):
                     raise ValueError("Invalid tile mode")
                 enabled = changes.get("species_enabled", self.species_enabled)
                 if not isinstance(enabled, bool) or (enabled and self.worker is None):
@@ -703,6 +801,35 @@ class BirdcamPipeline:
                 "privacy_blur": self.enable_privacy_blur,
             }
 
+    def _telemetry(self):
+        now = time.monotonic()
+        if now >= self._next_storage:
+            self._next_storage = now + 5
+            try:
+                self._storage["detections_log_bytes"] = os.path.getsize(self.jsonl_path)
+            except OSError:
+                self._storage["detections_log_bytes"] = 0
+            try:
+                self._storage["snapshots_count"] = sum(
+                    p.is_file() and not p.name.startswith(".") for p in Path(self.snapshots_dir).iterdir()
+                )
+            except OSError:
+                self._storage["snapshots_count"] = 0
+            try:
+                self._storage["disk_free_gb"] = round(shutil.disk_usage(self.data_dir).free / 1e9, 1)
+            except OSError:
+                self._storage["disk_free_gb"] = None
+        return {
+            **self._storage, "frame_width": self.width, "frame_height": self.height,
+            "source_kind": self.source.source_kind, "reconnect_count": self.source.reconnect_count,
+            "stream_uptime_sec": int(now - self.stream_start),
+            "stage1_ms": round(sum(self.stage1) / max(1, len(self.stage1)), 3),
+            "tile_mode_effective": self.effective_mode,
+            "passes_per_frame": {"off": 1, "2x2": 3, "3x3": 4}[self.effective_mode],
+            "privacy_blur_active": self.enable_privacy_blur, "privacy_blurred_frames": self.blurred,
+            "session_confirmed_sightings": self.hud.bird_count,
+        }
+
     def _health(self, status: str) -> dict[str, Any]:
         settings = self.settings()
         top = self.worker.last_top if settings["species_enabled"] else None
@@ -714,6 +841,7 @@ class BirdcamPipeline:
         return {
             **settings,
             **metrics,
+            **self._telemetry(),
             "paused": paused,
             "last_top_species": top[0] if top else None,
             "last_top_species_conf": top[1] if top else None,
@@ -781,15 +909,19 @@ class BirdcamPipeline:
 
     def process_frame(self, frame: np.ndarray) -> tuple[np.ndarray, DetectionResult]:
         with self._settings_lock:
-            tiled = self.tile_mode == "2x2" or (
-                self.tile_mode == "auto" and frame.shape[1] >= 960 and "edgetpu" in self.detector.backend
-            )
+            self.height, self.width = frame.shape[:2]
+            mode = self.tile_mode
+            if mode == "auto":
+                mode = "2x2" if self.width >= 960 and "edgetpu" in self.detector.backend else "off"
+            self.effective_mode = mode
+            start = time.perf_counter()
             confidence = self.detector.confidence_threshold
-            if tiled:
-                result = detect_tiled(self.detector, frame, self._frame_index, self.metrics)
+            if mode != "off":
+                result = detect_tiled(self.detector, frame, self._frame_index, self.metrics, mode)
             else:
                 full = _detect_pass(self.detector, frame, self.metrics)
                 result = DetectionResult(_nms_detections(full.detections), full.inference_ms, full.backend)
+            self.stage1.append((time.perf_counter() - start) * 1000)
             self._frame_index += 1
             self.hud.tpu_latency = result.inference_ms
             now = time.monotonic()
@@ -797,6 +929,7 @@ class BirdcamPipeline:
                 d for d in result.detections if d.confidence >= confidence and trackable(d.label, self.class_mode)
             ]
             seen = self.tracker.update(visible, now)
+            expired = []
             last_hit = None
             if self.species_enabled:
                 expired = self.worker.update(frame, self.tracker.tracks, seen, now, self.species_threshold)
@@ -810,7 +943,10 @@ class BirdcamPipeline:
                 for track in self.tracker.tracks.values()
             ]
 
+            self.science.observe(seen, displays + [(t, t.display(self.species_threshold)) for t in expired])
+
         annotated = frame.copy()
+        blurred = False
         for det in result.detections:
             if (
                 self.enable_privacy_blur
@@ -818,6 +954,8 @@ class BirdcamPipeline:
                 and det.confidence >= self.privacy_threshold
             ):
                 apply_privacy_blur(annotated, det.bbox_xyxy)
+                blurred = True
+        self.blurred += int(blurred)
         for track, display in displays:
             self._log_track(track, display)
             _draw_detection_box(annotated, display)

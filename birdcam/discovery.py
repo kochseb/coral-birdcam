@@ -10,6 +10,7 @@ import threading
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 
@@ -175,6 +176,18 @@ class StreamRegistry:
         except (requests.RequestException, OSError, ValueError):
             logger.info("YouTube metadata unavailable for %s", stream.url)
 
+    def observation_site(self) -> dict:
+        with self._lock:
+            active = self._active
+            label = active.title
+            if "://" in label:
+                label = urlsplit(active.url).hostname or "Camera"
+            elif active.url == "synthetic":
+                label = "Synthetic Test Stream (Offline)"
+            elif label == active.url:
+                label = Path(label).name
+            return {"city": sanitize_url_for_display(active.city), "source_label": label}
+
     def state(self) -> dict:
         files = list_media()
         with self._lock:
@@ -186,6 +199,8 @@ class StreamRegistry:
                 "paused": self._pause is not None,
                 "custom_sources": self.cameras.public(),
                 "local_files": files,
+                "built_in": {"url": "synthetic", "group": "Built-in Test Source",
+                             "label": "Synthetic Test Stream (Offline)"},
                 "demos": [s.public() for s in self._streams],
                 "city": active.city,
                 "switching": self._pending is not None,
@@ -252,7 +267,9 @@ class StreamRegistry:
                 raise ValueError("Camera changed")
             entry = self._lookup(url, city)
             demo = any(s.url == url for s in self._streams)
-            if not source_id and not url.startswith("media/") and (not demo or label or source_mode != "auto"):
+            if url == "synthetic":
+                entry = Stream(url, "Synthetic Test Stream (Offline)")
+            elif not source_id and not url.startswith("media/") and (not demo or label or source_mode != "auto"):
                 source_id = self.cameras.save(url, label, city, source_mode)
             if label and label != sanitize_url_for_display(url):
                 entry = replace(entry, title=label)

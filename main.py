@@ -95,8 +95,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--privacy-threshold", type=float, default=os.getenv("PRIVACY_THRESHOLD", "0.55"))
     parser.add_argument("--verbose-ffmpeg", action="store_true", help="Show FFmpeg diagnostics")
     parser.add_argument(
-        "--tile-mode", choices=["auto", "off", "2x2"], default="auto",
-        help="Add two rotating tiles per frame (auto on EdgeTPU at widths >= 960)",
+        "--tile-mode", choices=["auto", "off", "2x2", "3x3"], default="auto",
+        help="Add rotating tiles per frame (auto on EdgeTPU at widths >= 960)",
     )
     parser.add_argument("--species-device", choices=["auto", "edgetpu", "cpu"], default="auto")
     parser.add_argument("--species-model")

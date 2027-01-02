@@ -810,6 +810,8 @@ def dashboard_client(server):
         handler(sock, ("127.0.0.1", 1), server)
         response = b"".join(call.args[0] for call in sock.sendall.call_args_list)
         head, payload = response.split(b"\r\n\r\n", 1)
+        if path == "/" or path.endswith(".csv"):
+            return int(head.split()[1]), payload.decode("utf-8")
         return int(head.split()[1]), json.loads(payload)
 
     return request
@@ -928,7 +930,7 @@ def test_pipeline_hot_switch_and_rollback(tmp_path, monkeypatch, failure):
     old = pipeline.source
     old.release = Mock(wraps=old.release)
     pipeline.process_frame(old.get_frame())
-    candidate = Mock()
+    candidate = Mock(source_kind="yt_dlp", reconnect_count=0)
     candidate.get_frame.return_value = None if failure else old.get_frame()
     factory = Mock(return_value=candidate)
     monkeypatch.setattr("birdcam.pipeline.VideoSource", factory)
@@ -1913,6 +1915,9 @@ def test_custom_camera_store_http_redaction_and_delete(tmp_path, monkeypatch, ca
     assert state["privacy_blur"] is True
     health = request("GET", "/health.json")[1]
     assert health["source"] == state["source"] == masked
+    for route in ("/api/citizen-science", "/api/citizen-science.csv"):
+        report = str(request("GET", route)[1])
+        assert "private-password" not in report and "viewer:" not in report
     for value in (str(state), str(health), caplog.text, pipeline.status_path.read_text(),
                   (tmp_path / "detections.jsonl").read_text(), pipeline.session.csv_bytes().decode()):
         assert "viewer:private-password" not in value and masked in value
@@ -1980,3 +1985,92 @@ def test_doctor_and_camera_use_identical_resolver_arguments(blocked_youtube, tmp
     assert f"deno:{deno}" in first.args[0]
     assert doctor.probe_youtube()["detail"] == "youtube_bot_block"
     assert blocked_youtube.call_args == first
+
+
+@pytest.fixture
+def offline_dashboard(tmp_path, monkeypatch):
+    server = Mock()
+    monkeypatch.setattr("birdcam.pipeline.DashboardHTTPServer", server)
+    monkeypatch.setattr("birdcam.discovery.requests.get", Mock(side_effect=AssertionError("network")))
+    pipeline = pipeline_for(tmp_path, BirdDetector(mock=True), output_mode="mjpeg", city_name="")
+    pipeline._init_output(640, 480, 25)
+    yield pipeline, dashboard_client(server)
+    pipeline._mjpeg.release()
+
+
+def test_builtin_offline_source_and_favicon(offline_dashboard, monkeypatch):
+    pipeline, request = offline_dashboard
+    monkeypatch.setattr("birdcam.sources.subprocess.run", Mock(side_effect=AssertionError("yt-dlp")))
+    html = request("GET", "/")[1]
+    assert 'rel="icon" href="data:image/svg+xml,' in html and "🐦" in html
+    assert request("GET", "/api/streams")[1]["built_in"]["url"] == "synthetic"
+    for field in ("source", "url"):
+        pipeline.streams.block()
+        assert request("POST", "/api/source", {field: "synthetic"})[0] == 202
+        assert pipeline._switch_source(pipeline.streams.pending).shape == (480, 640, 3)
+        assert not pipeline.streams.state()["paused"]
+
+
+def test_fine_tiles_and_health(offline_dashboard, monkeypatch):
+    pipeline, request = offline_dashboard
+    assert build_parser().parse_args(["--tile-mode", "3x3"]).tile_mode == "3x3"
+    monkeypatch.setattr(birdcam_ctl, "DATA", pipeline.data_dir)
+    start = Mock(return_value=0)
+    monkeypatch.setattr(birdcam_ctl, "start", start)
+    assert birdcam_ctl.main(["start", "--tile-mode", "3x3"]) == 0
+    assert start.call_args.args[1] == ["--tile-mode", "3x3"]
+    assert request("POST", "/api/settings", {"tile_mode": "3x3"})[0] == 200
+    frame = np.zeros((100, 100, 3), np.uint8)
+    frame[:, :, 0], frame[:, :, 1] = np.indices((100, 100))
+    origins = []
+    people = [Detection(0, "person", .9, (x, 1, x + 12, 21)) for x in (1, 25)]
+
+    def detect(image):
+        if image.shape == frame.shape:
+            return DetectionResult(people, 3, "mock")
+        assert image.shape == (42, 42, 3)
+        origins.append(tuple(image[0, 0, :2]))
+        return DetectionResult([], 3, "mock")
+
+    monkeypatch.setattr(pipeline.detector, "detect", detect)
+    for i in range(3):
+        pipeline.process_frame(frame)
+        assert len(origins) == (i + 1) * 3
+    assert set(origins) == {(x, y) for x in (0, 29, 58) for y in (0, 29, 58)}
+    pipeline._mjpeg.update_health(pipeline._heartbeat("live"))
+    for data in (request("GET", "/health.json")[1], json.loads(pipeline.status_path.read_text())):
+        assert data["passes_per_frame"] == 4 and data["tile_mode_effective"] == "3x3"
+        assert data["stage1_ms"] >= 0 and data["privacy_blurred_frames"] == 3
+        assert data["source_kind"] == "synthetic" and data["privacy_blur_active"]
+        assert data["frame_width"] == data["frame_height"] == 100
+        assert data["disk_free_gb"] >= 0 and data["detections_log_bytes"] == 0
+        assert data["snapshots_count"] == data["reconnect_count"] == 0
+        assert data["python_version"] and data["platform_tag"]
+
+
+def test_count_window_peaks_and_reset(offline_dashboard, monkeypatch):
+    pipeline, request = offline_dashboard
+    frame = np.zeros((100, 300, 3), np.uint8)
+    birds = [Detection(15, "bird", .9, (x, 10, x + 30, 50)) for x in (5, 65, 125)]
+    batches = [birds[:2], birds[:2], birds[2:], birds[2:]]
+    detect = Mock(side_effect=[DetectionResult(batch, 1, "mock") for batch in batches])
+    monkeypatch.setattr(pipeline.detector, "detect", detect)
+    for _ in batches:
+        pipeline.process_frame(frame)
+    path = "/api/citizen-science"
+    row, = request("GET", path)[1]["species"]
+    assert row["species_label"] == "Unclassified bird"
+    assert row["confirmed_tracks"] == 3 and row["peak_simultaneous_count"] == 2
+    assert row["first_seen_utc"] <= row["last_seen_utc"]
+    tracks = list(pipeline.tracker.tracks.values())
+    for track in tracks[:2]:
+        track.votes.append(("Robin", .87))
+    pipeline.science.observe([], [(t, t.display(.3)) for t in tracks])
+    rows = list(csv.DictReader(io.StringIO(request("GET", path + ".csv")[1])))
+    assert [(r["species_label"], r["peak_simultaneous_count"], r["confirmed_tracks"]) for r in rows] == [
+        ("Robin", "2", "2"), ("Unclassified bird", "1", "1")
+    ]
+    log = Path(pipeline.jsonl_path).read_bytes()
+    assert request("POST", path + "/reset", {})[0] == 200
+    assert request("GET", path)[1]["species"] == []
+    assert Path(pipeline.jsonl_path).read_bytes() == log and pipeline.hud.bird_count == 3

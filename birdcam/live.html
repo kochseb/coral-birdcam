@@ -1,7 +1,8 @@
 <!doctype html>
 <html lang="en"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta charset="utf-8"><meta http-equiv="x-dns-prefetch-control" content="off"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Coral Birdcam</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🐦</text></svg>">
 <style>
 :root{color-scheme:dark}
 body{background:#101615;color:#e5efeb;font:16px system-ui;margin:auto;max-width:1100px;padding:4vw}
@@ -63,12 +64,36 @@ dialog small{line-height:1.5}
   #pause{flex:1}
   dialog{width:calc(100vw - 4.25rem)}
 }
+#toggle{width:auto;height:auto;line-height:1.6;border:0;background:none;color:inherit;font-size:1rem}
+#arrow{color:#86e5b3}
+#cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr));gap:.8rem}
+#cards section{padding:1rem;border-radius:12px;background:#192420}
+#cards section div,.science-head{display:flex;justify-content:space-between;align-items:center;gap:.6rem}
+#cards section div{font-size:.87rem;line-height:1.8;color:#bdd0c9}
+#cards strong{color:#fff;text-align:right;overflow-wrap:anywhere}
+#cards h3,.science-head h2{margin:0 0 .5rem}
+#science{width:min(44rem,85vw);overflow-wrap:anywhere}
+#science nav{display:flex;flex-wrap:wrap;gap:.7rem 1rem}
+#science nav a{width:auto;height:auto;font-size:.95rem;line-height:1.4;border:none;background:none;text-decoration:underline}
+#sightings,.compact{width:auto;padding:0 .7rem;font-size:.95rem}
+#science .actions{justify-content:flex-start;gap:.4rem}
+#manual-copy{width:100%;height:7rem}
+.table-wrap{overflow:auto;max-height:36vh}
+table{width:100%;border-collapse:collapse;font-size:.9rem;font-variant-numeric:tabular-nums}
+td,th{padding:.65rem .45rem;border-bottom:1px solid #35443f;text-align:right}
+td:first-child,th:first-child{text-align:left;min-width:8rem}
+th{position:sticky;top:0;background:#1b2926;font-size:.8rem;overflow-wrap:normal}
+td:nth-child(2){color:#86e5b3;font-weight:bold}
+td:last-child{white-space:nowrap}
+.scope{flex-wrap:wrap}
+@media(max-width:550px){#class-mode{flex-basis:100%}#sightings,#csv{flex:1}#science{width:calc(100vw - 4.25rem)}}
 </style></head>
 <body><header><h1>Coral Birdcam</h1><output id="status">Connecting…</output></header>
 <div id="diagnostic" role="alert" hidden></div>
 <img id="feed" src="/stream.mjpg" alt="Live camera feed">
 <div id="placeholder" role="status" aria-label="Stream paused — select a camera or tap Resume" hidden><strong>Stream paused</strong><small>Select a camera or tap Resume</small></div>
-<footer><span id="weather"></span><span id="backend"></span><span id="privacy" aria-live="polite"></span></footer>
+<footer><span id="weather"></span><button id="toggle" aria-expanded="false" aria-controls="telemetry" aria-label="System &amp; Camera Telemetry"><span id="backend"></span> <span id="arrow">▾</span></button><span id="privacy" aria-live="polite"></span></footer>
+<section id="telemetry" hidden><h3>System &amp; Camera Telemetry</h3><div id="cards"></div></section>
 <div class="controls">
   <div class="camera">
     <select id="source" aria-label="Camera or stream" disabled><option>Loading streams…</option></select>
@@ -88,6 +113,7 @@ dialog small{line-height:1.5}
       <option value="wildlife">Detect: Wildlife (Bears…)</option>
       <option value="all">Detect: All COCO</option>
     </select>
+    <button id="sightings">🌿 Sightings</button>
     <a id="csv" href="/api/session.csv" download title="Download session sightings" aria-label="Download session CSV">⬇ CSV</a>
   </div>
   <div class="settings">
@@ -108,6 +134,7 @@ dialog small{line-height:1.5}
       <option value="auto">Tiles auto</option>
       <option value="off">Tiles off</option>
       <option value="2x2">Tiles 2×2</option>
+      <option value="3x3">Tiles 3×3 (Fine)</option>
     </select>
   </div>
 </div>
@@ -142,8 +169,136 @@ dialog small{line-height:1.5}
     </div>
   </form>
 </dialog>
+<dialog id="science" aria-labelledby="science-title">
+  <div class="science-head"><h2 id="science-title">🌿 Sightings</h2><button id="close-science" aria-label="Close">×</button></div>
+  <div id="window-info"></div>
+  <small id="conditions"></small>
+  <div class="actions">
+    <button id="reset-count">Reset Count Window</button>
+    <a class="compact" href="/api/citizen-science.csv" download>↓ Summary CSV</a>
+    <button id="copy-list">Copy Checklist</button>
+  </div>
+  <small role="status" id="copy-status"></small>
+  <textarea id="manual-copy" hidden readonly aria-label="Checklist"></textarea>
+  <div class="table-wrap">
+    <table><thead><tr><th>Species</th><th>Max Simultaneous</th><th>Total Visits</th><th>Top Conf</th><th>Last Seen</th></tr></thead>
+      <tbody id="counts"></tbody></table>
+  </div>
+  <p id="empty">Waiting for confirmed birds…</p>
+  <small>AI species labels (<code>inat_bird</code>) are pre-sorting hints and can misidentify similar species through window glass or low light. Always verify birds yourself and report Max Simultaneous Count (not Total Visits). Zero data is sent automatically.</small>
+  <h3>Reporting portals &amp; local contacts</h3>
+  <nav>
+    <a href="https://www.naturgucker.de/" target="_blank" rel="noopener noreferrer">NABU-naturgucker</a>
+    <a href="https://www.nabu.de/tiere-und-pflanzen/aktionen-und-projekte/" target="_blank" rel="noopener noreferrer">NABU Vogelzähl-Aktionen</a>
+    <a href="https://www.ornitho.de/" target="_blank" rel="noopener noreferrer">ornitho.de · DACH</a>
+    <a href="https://ebird.org/" target="_blank" rel="noopener noreferrer">eBird</a>
+    <a href="https://www.inaturalist.org/" target="_blank" rel="noopener noreferrer">iNaturalist</a>
+    <a href="https://www.nabu.de/wir-ueber-uns/organisation/vor-ort/index.html" target="_blank" rel="noopener noreferrer">Regionaler NABU vor Ort</a>
+    <a id="local-group" target="_blank" rel="noopener noreferrer" hidden></a>
+  </nav>
+</dialog>
 <script>
 const byId = id => document.getElementById(id);
+const panels = [
+  ['Camera Input', [
+    ['Source','source_kind'], ['Resolution','resolution'], ['FPS','fps'],
+    ['Uptime','stream_uptime_sec',' s'], ['Reconnects','reconnect_count']
+  ]],
+  ['Vision & EdgeTPU', [
+    ['Stage 1','backend'], ['Mean latency','stage1_ms',' ms'], ['Tiles','tile_mode_effective'],
+    ['Passes / frame','passes_per_frame'], ['Stage 2','species_backend'], ['Species','species_ms',' ms'],
+    ['TPU load','tpu_load_pct','%'], ['TPU passes / s','tpu_passes_per_sec'],
+    ['Privacy blur','blur'], ['Blurred frames','privacy_blurred_frames']
+  ]],
+  ['Storage & Host', [
+    ['Host','platform_tag'], ['Python','python_version'], ['Sightings','session_confirmed_sightings'],
+    ['Log','detections_log_bytes',' B'], ['Snapshots','snapshots_count'], ['Free space','disk_free_gb',' GB']
+  ]]
+];
+const readings = [];
+for(const [heading, fields] of panels){
+  const card = document.createElement('section'), title = document.createElement('h3');
+  title.textContent = heading;
+  card.append(title);
+  for(const [name,key,unit=''] of fields){
+    const row = document.createElement('div'), value = document.createElement('strong');
+    row.append(name,value);
+    card.append(row);
+    readings.push([value,key,unit]);
+  }
+  byId('cards').append(card);
+}
+byId('toggle').onclick = () => {
+  const panel = byId('telemetry');
+  panel.hidden = !panel.hidden;
+  byId('toggle').setAttribute('aria-expanded',String(!panel.hidden));
+  byId('arrow').textContent = panel.hidden ? '▾' : '▴';
+};
+const science = byId('science');
+let checklist = '', reportVersion = 0;
+async function updateReport(reset=false){
+  const version = ++reportVersion;
+  try {
+    const reply = await fetch('/api/citizen-science' + (reset ? '/reset' : ''), {
+      method: reset ? 'POST' : 'GET', cache:'no-store', signal:AbortSignal.timeout(5000)
+    });
+    if(!reply.ok) throw Error();
+    const data = await reply.json();
+    if(version !== reportVersion) return;
+    const header = [new Date(data.session_started_utc).toLocaleString(), data.observation_duration_min + ' min', data.city].filter(Boolean).join(' · ');
+    byId('window-info').textContent = header;
+    byId('conditions').textContent = [data.source_label,data.weather_summary].filter(Boolean).join(' · ');
+    const local = byId('local-group');
+    local.hidden = !data.city;
+    if(data.city){
+      local.href = 'https://duckduckgo.com/?q=' + encodeURIComponent('NABU ' + data.city);
+      local.textContent = 'NABU-Gruppe in ' + data.city + ' suchen';
+    } else local.removeAttribute('href');
+    byId('counts').replaceChildren();
+    byId('empty').hidden = data.species.length > 0;
+    const lines = [header, 'Peak Simultaneous Count'];
+    for(const s of data.species){
+      const row = byId('counts').insertRow();
+      for(const field of [s.species_label,s.peak_simultaneous_count,s.confirmed_tracks,
+          Math.round(s.max_confidence * 100)+'%',new Date(s.last_seen_utc).toLocaleTimeString()]){
+        row.insertCell().textContent = field;
+      }
+      lines.push(s.species_label + ': ' + s.peak_simultaneous_count);
+    }
+    checklist = lines.join('\n');
+    byId('copy-list').disabled = false;
+  } catch {
+    byId('copy-status').textContent = 'Could not update the count window.';
+  }
+}
+byId('sightings').onclick = () => {
+  science.showModal();
+  byId('copy-list').disabled = true;
+  byId('copy-status').textContent = '';
+  byId('manual-copy').hidden = true;
+  updateReport();
+};
+byId('close-science').onclick = () => science.close();
+byId('reset-count').onclick = async () => {
+  if(!confirm('Start a new count window for all viewers? The session CSV and detection log will stay intact.')) return;
+  byId('manual-copy').hidden = true;
+  byId('copy-status').textContent = '';
+  byId('reset-count').disabled = true;
+  await updateReport(true);
+  byId('reset-count').disabled = false;
+};
+byId('copy-list').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(checklist);
+    byId('copy-status').textContent = 'Checklist copied.';
+  } catch {
+    const field = byId('manual-copy');
+    field.hidden = false;
+    field.value = checklist;
+    field.select();
+    byId('copy-status').textContent = 'Copy the selected checklist.';
+  }
+};
 const select = byId('source'), reload = byId('reload'), link = byId('open'), feed = byId('feed');
 const classMode = byId('class-mode'), confidence = byId('confidence'), species = byId('species'), tiles = byId('tiles');
 const youtube = /^https:\/\/(www\.)?youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}$/;
@@ -188,8 +343,10 @@ function render(state){
       return (s.is_live ? '🔴 ' : '') + s.title.replace(/^(?:\s*🔴\uFE0F?\s*)+/u, '') +
         (s.channel ? ' — ' + s.channel : '');
     }
+    const builtin = state.built_in;
+    group(builtin.group).append(new Option(builtin.label, builtin.url));
     const mine = group('My Cameras & Streams');
-    if(!state.source_id && !state.local_files.includes(state.source) &&
+    if(state.source !== builtin.url && !state.source_id && !state.local_files.includes(state.source) &&
        !state.demos.some(s => s.url === state.source)){
       const option = new Option(title(active), state.source);
       option.disabled = true;
@@ -294,6 +451,10 @@ async function refresh(action, body){
       health.paused ? 'Paused' : health.status;
     byId('weather').textContent = !switching && health.source === state.source ? health.weather || '' : '';
     const load = Number.isFinite(health.tpu_load_pct) ? ' · TPU ' + health.tpu_load_pct.toFixed(0) + '%' : '';
+    health.resolution = health.frame_width ? health.frame_width + ' × ' + health.frame_height : '—';
+    health.blur = health.privacy_blur_active ? 'ON' : 'OFF';
+    for(const [node,key,unit] of readings) node.textContent = health[key] == null ? '—' : health[key] + unit;
+    if(science.open && !byId('reset-count').disabled) updateReport();
     byId('backend').textContent = (health.backend || '') + load;
   } catch {
     if(request === generation){

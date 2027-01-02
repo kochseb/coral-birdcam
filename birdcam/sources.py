@@ -153,6 +153,8 @@ def validate_network_url(url: str) -> bool:
 def validate_dashboard_source(url: str) -> str:
     if not isinstance(url, str) or not url or len(url) > 2048:
         raise ValueError("Invalid source")
+    if url == "synthetic":
+        return url
     if url.startswith("media/"):
         media_path(url)
         return url
@@ -347,10 +349,19 @@ class VideoSource:
         self._web = is_web_stream_url(self.raw_source, source_mode)
         self._resolved_at = 0.0
         self._resolved_source: str | int = self.raw_source
+        self.reconnect_count = 0
         self._frame_idx = 0
 
         self._connect()
         self._pending_failure = self.cap is None
+
+    @property
+    def source_kind(self) -> str:
+        if self._is_synthetic:
+            return "synthetic"
+        if self._web:
+            return "yt_dlp"
+        return "direct" if self.live else "local_file"
 
     def reset_backoff(self) -> None:
         self.last_stream_error_kind: str | None = None
@@ -430,6 +441,8 @@ class VideoSource:
         if self.cap is not None and self._web and time.monotonic() - self._resolved_at >= 14400:
             self.release()
         if self.cap is None and not self._pending_failure:
+            if self.live and self.last_stream_error_kind:
+                self.reconnect_count += 1
             try:
                 self._connect()
             except (ValueError, OSError, cv2.error):

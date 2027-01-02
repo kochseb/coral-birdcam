@@ -455,7 +455,10 @@ def main(argv: list[str] | None = None) -> int:
     cookies.add_argument("--cookies-from-browser", help="Import YouTube cookies via yt-dlp, e.g. firefox")
     parser.add_argument("--delay", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--pull", action="store_true", help="Update a clean checkout before restarting")
+    parser.add_argument("--tile-mode", choices=("auto", "off", "2x2", "3x3"))
     args, extra = parser.parse_known_args(argv)
+    if args.tile_mode:
+        extra.extend(["--tile-mode", args.tile_mode])
     if args.cookies_file:
         extra.extend(["--cookies-file", args.cookies_file])
     if args.cookies_from_browser:
