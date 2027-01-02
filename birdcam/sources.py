@@ -16,7 +16,7 @@ os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "32" if "--verbose-ffmpeg" in sy
 import cv2
 import numpy as np
 
-from scripts.runtime_support import resolve_ytdlp_command
+from scripts.runtime_support import resolve_ytdlp_command, ytdlp_options
 
 logger = logging.getLogger(__name__)
 
@@ -110,12 +110,74 @@ def _open_network_capture(url: str) -> cv2.VideoCapture:
                 os.environ.pop(key, None)
 
 
+STREAM_ERROR_HINTS = {
+    "youtube_bot_block": (
+        "YouTube blocked anonymous live extraction (bot check). Switch to a non-live video/local RTSP "
+        "stream, install deno + nightly yt-dlp, or place cookies in data/cookies.txt."
+    ),
+    "youtube_missing_js_runtime": (
+        "YouTube needs a JavaScript runtime. Install Deno or Node.js and update yt-dlp[default]. "
+        "Run python scripts/doctor.py for setup commands."
+    ),
+    "stream_offline": "This stream is offline or unavailable. Choose another camera or try again later.",
+    "network_error": "Cannot open the stream. Check the connection, source URL and yt-dlp installation.",
+}
+_BOT_BACKOFF = (30, 60, 120, 300)
+
+
+class StreamResolutionError(RuntimeError):
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+        self.hint = STREAM_ERROR_HINTS[kind]
+        super().__init__(f"yt-dlp could not resolve video stream ({kind}). {self.hint}")
+
+
+def _error_kind(stderr: str | bytes | None) -> str:
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", "replace")
+    message = (stderr or "").lower().replace("’", "'")
+    # yt-dlp can emit a JS warning before a more specific terminal error.
+    if "sign in to confirm you're not a bot" in message:
+        return "youtube_bot_block"
+    if any(text in message for text in (
+        "is offline", "stream offline", "live_stream_offline", "not currently live",
+        "live event will begin", "live stream recording is not available",
+        "video unavailable", "premieres in", "live stream has ended", "livestream has ended",
+    )):
+        return "stream_offline"
+    if re.search(
+        r"(?:no (?:supported |usable )?|missing )(?:javascript|js) runtime"
+        r"|(?:javascript|js) runtime (?:not found|is required)"
+        r"|(?:deno|node): command not found",
+        message,
+    ):
+        return "youtube_missing_js_runtime"
+    return "network_error"
+
+
+def _parse_video(stdout: str, metadata: dict | None) -> str | None:
+    video = None
+    for line in stdout.splitlines():
+        line = line.strip()
+        if metadata is not None and line.startswith("birdcam:"):
+            try:
+                info = json.loads(line.removeprefix("birdcam:"))
+            except ValueError:
+                continue
+            if isinstance(info, dict):
+                metadata.update(info)
+        elif video is None and re.fullmatch(r"https?://[^/\s]+(?:/\S*)?", line):
+            video = line
+    return video
+
+
 def resolve_stream_url(source: str, metadata: dict | None = None) -> str:
     canonical = normalize_youtube_url(source)
     if not canonical and not is_web_stream_url(source):
         return source
 
-    command = resolve_ytdlp_command()
+    options, env = ytdlp_options(youtube=bool(canonical))
+    command = resolve_ytdlp_command() + options
     if canonical:
         source = canonical
         command += ["--no-playlist", "-f", _YOUTUBE_FORMAT]
@@ -124,32 +186,33 @@ def resolve_stream_url(source: str, metadata: dict | None = None) -> str:
             command += ["--print", "birdcam:%(.{title,channel,uploader,is_live,live_status})j"]
     else:
         command += ["-f", "best[height<=720]/best"]
-    try:
-        proc = subprocess.run(
-            command + ["-g", "--", source],
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            check=True,
-            timeout=15,
-        )
-        video = None
-        for line in proc.stdout.splitlines():
-            line = line.strip()
-            if metadata is not None and line.startswith("birdcam:"):
-                try:
-                    info = json.loads(line.removeprefix("birdcam:"))
-                except ValueError:
-                    continue
-                if isinstance(info, dict):
-                    metadata.update(info)
-            elif video is None and re.fullmatch(r"https?://[^/\s]+(?:/\S*)?", line):
-                video = line
-        if video:
-            return video
-    except (OSError, subprocess.SubprocessError):
-        pass
-    raise RuntimeError("yt-dlp could not resolve video stream") from None
+
+    anonymous = canonical and "--cookies" not in options and "--cookies-from-browser" not in options
+    fallback = ["--extractor-args", "youtube:player_client=ios,mweb,web_embedded"]
+    for client in ([], fallback):
+        try:
+            proc = subprocess.run(
+                command + client + ["-g", "--", source],
+                env=env,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=True,
+            )
+            video = _parse_video(proc.stdout, metadata)
+            if video:
+                return video
+            kind = _error_kind(proc.stderr)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            kind = _error_kind(exc.stderr)
+        except (OSError, subprocess.SubprocessError):
+            kind = "network_error"
+        # Only an anonymous bot check permits a second attempt. Preserve the
+        # cooldown even if the alternate clients fail for a different reason.
+        if not client and (not anonymous or kind != "youtube_bot_block"):
+            raise StreamResolutionError(kind)
+    raise StreamResolutionError("youtube_bot_block")
 
 
 class VideoSource:
@@ -164,7 +227,7 @@ class VideoSource:
         self.youtube_info: dict = {}
         self.reconnect_backoff = reconnect_backoff
         self.max_backoff = max_backoff
-        self._current_backoff = reconnect_backoff
+        self.reset_backoff()
 
         self.cap: cv2.VideoCapture | None = None
         self._static_frame: np.ndarray | None = None
@@ -178,6 +241,12 @@ class VideoSource:
 
         self._connect()
         self._pending_failure = self.cap is None
+
+    def reset_backoff(self) -> None:
+        self.last_stream_error_kind: str | None = None
+        self.retry_delay = 0.0
+        self._current_backoff = self.reconnect_backoff
+        self._bot_step = 0
 
     def _connect(self) -> None:
         if self._is_synthetic:
@@ -198,12 +267,14 @@ class VideoSource:
             try:
                 self._resolved_source = resolve_stream_url(self.raw_source, self.youtube_info)
                 self._resolved_at = time.monotonic()
-            except RuntimeError:
-                logger.warning("Cannot resolve %s", redact_source_url(self.raw_source))
+            except StreamResolutionError as exc:
+                self.last_stream_error_kind = exc.kind
+                logger.warning("Cannot resolve %s: %s", redact_source_url(self.raw_source), exc.kind)
                 return
         else:
             self._resolved_source = self.raw_source
 
+        self.last_stream_error_kind = None
         logger.info("Opening video source: %s", redact_source_url(self.raw_source))
         if self.live and not self.raw_source.isdigit():
             configure_ffmpeg_logging(self.raw_source)
@@ -224,7 +295,7 @@ class VideoSource:
         self._frame_idx += 1
         return frame
 
-    def get_frame(self) -> np.ndarray | None:
+    def get_frame(self, *, wait_on_error: bool = True) -> np.ndarray | None:
         if self._is_synthetic:
             return self._generate_synthetic_frame()
 
@@ -242,17 +313,25 @@ class VideoSource:
         if self.cap is not None and self.cap.isOpened():
             ok, frame = self.cap.read()
             if ok:
-                self._current_backoff = self.reconnect_backoff
+                self.reset_backoff()
                 return frame
         self.release()
         if not self.live:
             self.eof = True
             return None
+        if self.last_stream_error_kind == "youtube_bot_block":
+            self.retry_delay = _BOT_BACKOFF[self._bot_step]
+            self._bot_step = min(self._bot_step + 1, len(_BOT_BACKOFF) - 1)
+        else:
+            self.last_stream_error_kind = self.last_stream_error_kind or "network_error"
+            self.retry_delay = self._current_backoff
+            self._current_backoff = min(self.max_backoff, self._current_backoff * 2)
         logger.warning(
-            "Lost stream %s, reconnecting in %.1f s", redact_source_url(self.raw_source), self._current_backoff
+            "Lost stream %s, reconnecting in %.1f s", redact_source_url(self.raw_source), self.retry_delay
         )
-        time.sleep(self._current_backoff)
-        self._current_backoff = min(self.max_backoff, self._current_backoff * 2)
+        # The dashboard publishes the error before its interruptible wait.
+        if wait_on_error:
+            time.sleep(self.retry_delay)
         return None
 
     def get_dimensions(self) -> tuple[int, int, int]:

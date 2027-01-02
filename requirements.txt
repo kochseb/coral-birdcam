@@ -4,7 +4,7 @@ python-dotenv
 requests
 urllib3>=2
 av>=13
-yt-dlp
+yt-dlp[default]
 mcp>=1.2.0
 pytest
 tflite-runtime; sys_platform == 'linux' and python_version < '3.12'

@@ -68,6 +68,9 @@ def _resolve_source(explicit_source: str | None) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="coral-birdcam EdgeTPU/CPU vision sensor")
+    cookies = parser.add_mutually_exclusive_group()
+    cookies.add_argument("--cookies-file", help="Netscape cookie file for YouTube")
+    cookies.add_argument("--cookies-from-browser", help="Import YouTube cookies via yt-dlp, e.g. firefox")
     parser.add_argument(
         "--source", default=None, help="RTSP URL, YouTube/HTTP URL, file path, webcam index, or 'synthetic'"
     )
@@ -149,6 +152,9 @@ def main() -> None:
     from birdcam.sources import VideoSource, configure_ffmpeg_logging
 
     args = build_parser().parse_args()
+    if args.cookies_file or args.cookies_from_browser:
+        os.environ["YTDLP_COOKIES_FILE"] = args.cookies_file or ""
+        os.environ["YTDLP_COOKIES_BROWSER"] = args.cookies_from_browser or ""
 
     source_uri = _resolve_source(args.source)
     configure_ffmpeg_logging(source_uri, args.verbose_ffmpeg)

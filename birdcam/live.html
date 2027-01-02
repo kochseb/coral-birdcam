@@ -30,8 +30,11 @@ button,a{flex:none;width:42px;text-align:center;line-height:38px;font-size:1.3re
 :is(button,a,select):hover{border-color:#86e5b3}
 :disabled{opacity:.6;cursor:wait}small{display:block;margin-top:.6rem;color:#bdd0c9}
 #notice.error{color:#ffb198}
+#diagnostic{color:#ffda8b;background:#392a13;border:1px solid #c78d36;border-radius:8px;
+  padding:.75rem 1rem;margin-top:1rem;line-height:1.45}
 </style></head>
 <body><header><h1>Coral Birdcam</h1><output id="status">Connecting…</output></header>
+<div id="diagnostic" role="alert" hidden></div>
 <img id="feed" src="/stream.mjpg" alt="Live camera feed">
 <footer><span id="weather"></span><span id="backend"></span></footer>
 <div class="controls">
@@ -175,7 +178,12 @@ async function refresh(action, body){
     else if(!response.ok && action === 'source') showError(state.error || 'Could not switch camera.');
     const health = await (await fetch('/health.json', {cache:'no-store', signal:AbortSignal.timeout(5000)})).json();
     if(request !== generation) return;
-    byId('status').textContent = switching ? 'Switching camera…' : health.status;
+    const diagnostic = byId('diagnostic');
+    const blocked = health.stream_error_kind === 'youtube_bot_block';
+    diagnostic.hidden = switching || !health.stream_error_hint;
+    const hint = diagnostic.hidden ? '' : health.stream_error_hint;
+    if(diagnostic.textContent !== hint) diagnostic.textContent = hint;
+    byId('status').textContent = switching ? 'Switching camera…' : blocked ? 'YouTube blocked' : health.status;
     byId('weather').textContent = !switching && health.source === current ? health.weather || '' : '';
     const load = Number.isFinite(health.tpu_load_pct) ? ' · TPU ' + health.tpu_load_pct.toFixed(0) + '%' : '';
     byId('backend').textContent = (health.backend || '') + load;

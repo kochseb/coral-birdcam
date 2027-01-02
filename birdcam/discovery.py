@@ -12,12 +12,13 @@ from dataclasses import asdict, dataclass, replace
 
 import requests
 
+from scripts.runtime_support import resolve_ytdlp_command, ytdlp_options
+
 from .sources import (
     VIDEO_ID,
     WATCH_URL,
     normalize_youtube_url,
     redact_source_url,
-    resolve_ytdlp_command,
 )
 
 logger = logging.getLogger(__name__)
@@ -71,9 +72,11 @@ def _with_metadata(stream: Stream, data: dict) -> Stream:
 
 
 def discover_streams() -> list[Stream]:
+    options, env = ytdlp_options()
     proc = subprocess.run(
-        resolve_ytdlp_command()
+        resolve_ytdlp_command() + options
         + ["--flat-playlist", "--dump-single-json", "--no-warnings", "--", SEARCH_URL],
+        env=env,
         capture_output=True,
         encoding="utf-8",
         errors="replace",
@@ -116,6 +119,7 @@ class StreamRegistry:
         else:
             safe_source = redact_source_url(source)
             self._active = Stream(safe_source, safe_source, city=city if city is not None else "Halle (Saale)")
+        self.switch_event = threading.Event()
         self._pending: Stream | None = None
         self._error = ""
         self._discovering = False
@@ -188,7 +192,7 @@ class StreamRegistry:
                 if active.title == CUSTOM_TITLE and any(s.url == active.url for s in streams):
                     self._active = self._lookup(active.url, active.city)
         except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
-            logger.warning("Stream discovery failed, retaining previous streams: %s", exc)
+            logger.warning("Stream discovery failed, retaining previous streams: %s", type(exc).__name__)
         finally:
             with self._lock:
                 self._discovering = False
@@ -203,6 +207,7 @@ class StreamRegistry:
             if self._pending is not None:
                 return False
             self._pending = self._lookup(canonical, city.strip())
+            self.switch_event.set()
             self._error = ""
             return True
 
@@ -211,11 +216,12 @@ class StreamRegistry:
         with self._lock:
             return self._pending
 
-    def complete(self, stream: Stream | None, metadata: dict | None = None) -> None:
+    def complete(self, stream: Stream | None, metadata: dict | None = None, *, hint: str = "") -> None:
         with self._lock:
             if stream:
                 self._active = stream
                 self._enrich(metadata)
             else:
-                self._error = "Could not open stream. Restoring previous camera."
+                self._error = hint or "Could not open stream. Restoring previous camera."
             self._pending = None
+            self.switch_event.clear()

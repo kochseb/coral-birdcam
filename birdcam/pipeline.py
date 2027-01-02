@@ -30,7 +30,7 @@ from .detector import (
 )
 from .discovery import Stream, StreamRegistry
 from .metrics import InferenceMetrics
-from .sources import VideoSource, redact_source_url
+from .sources import STREAM_ERROR_HINTS, VideoSource, redact_source_url
 from .tracking import SpeciesWorker, Track, TrackDisplay, Tracker
 from .weather import Weather
 
@@ -317,7 +317,9 @@ class MJPEGServer:
         self._cond = threading.Condition()
         self._latest_jpeg: bytes | None = None
         self._frame_seq = 0
-        self._health: dict[str, Any] = {"status": "starting"}
+        self._health: dict[str, Any] = {
+            "status": "starting", "stream_error_kind": None, "stream_error_hint": "",
+        }
         self._stopped = False
 
         parent = self
@@ -403,7 +405,10 @@ class MJPEGServer:
                     # The capture thread may be blocked reconnecting. Age out
                     # completed passes even when no new frame arrives.
                     current = {**health, **settings(), **metrics.snapshot()}
-                    if streams.pending is not None or not current["species_enabled"]:
+                    pending = streams.pending is not None
+                    if pending:
+                        current.update(stream_error_kind=None, stream_error_hint="")
+                    if pending or not current["species_enabled"]:
                         current.update(last_top_species=None, last_top_species_conf=None)
                     self._json(current)
                 elif self.path.partition("?")[0] == "/stream.mjpg":
@@ -590,6 +595,7 @@ class BirdcamPipeline:
                 self.worker.reset()
             self.tracker.tracks.clear()
         self._frame_index = 0
+        self.source.reset_backoff()
         if self._mjpeg:
             self._mjpeg.update_health(self._heartbeat("switching"))
         # release() leaves the original VideoSource able to reconnect on its
@@ -598,14 +604,18 @@ class BirdcamPipeline:
         candidate = None
         try:
             candidate = VideoSource(stream.url)
-            frame = candidate.get_frame()
+            frame = candidate.get_frame(wait_on_error=False)
             if frame is None:
                 raise RuntimeError("No decodable frame")
         except (OSError, RuntimeError, ValueError, cv2.error):
             if candidate is not None:
                 candidate.release()
             logger.warning("Cannot switch to %s, restoring previous source", stream.url)
-            self.streams.complete(None)
+            kind = candidate.last_stream_error_kind if candidate else None
+            if stream.url == self.source.raw_source and kind == "youtube_bot_block":
+                # A manual retry of the same blocked URL must not retry again on rollback.
+                self.source = candidate
+            self.streams.complete(None, hint=STREAM_ERROR_HINTS.get(kind, ""))
             return None
         self.source = candidate
         self.safe_source = stream.url
@@ -667,6 +677,7 @@ class BirdcamPipeline:
     def _health(self, status: str) -> dict[str, Any]:
         settings = self.settings()
         top = self.worker.last_top if settings["species_enabled"] else None
+        kind = self.source.last_stream_error_kind if status == "reconnecting" else None
         return {
             **settings,
             **self.metrics.snapshot(),
@@ -674,6 +685,8 @@ class BirdcamPipeline:
             "last_top_species_conf": top[1] if top else None,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "status": status,
+            "stream_error_kind": kind,
+            "stream_error_hint": STREAM_ERROR_HINTS.get(kind, ""),
             "backend": self.detector.backend,
             "ready": self.detector.ready and status == "live",
             "source": self.safe_source,
@@ -686,7 +699,8 @@ class BirdcamPipeline:
     def _heartbeat(self, status: str) -> dict[str, Any]:
         health = self._health(status)
         now = time.monotonic()
-        if status != self._last_state or now - self._last_status >= self.log_interval_sec:
+        state = (status, health["stream_error_kind"])
+        if state != self._last_state or now - self._last_status >= self.log_interval_sec:
             tmp = self.status_path.with_suffix(f".{os.getpid()}.tmp")
             try:
                 tmp.write_text(json.dumps(health), encoding="utf-8")
@@ -694,7 +708,7 @@ class BirdcamPipeline:
             except OSError:
                 logger.warning("Cannot publish runtime status")
             self._last_status = now
-            self._last_state = status
+            self._last_state = state
         if self.weather:
             health["weather"] = self.weather.text
         return health
@@ -789,6 +803,18 @@ class BirdcamPipeline:
             self.hud.draw(annotated, last_hit)
         return annotated, result
 
+    def _wait_for_retry(self) -> None:
+        # Keep servicing Windows shutdown signals even during a five-minute cooldown.
+        remaining = self.source.retry_delay
+        while remaining > 0:
+            interval = min(remaining, 0.5)
+            if self.streams:
+                if self.streams.switch_event.wait(interval):
+                    break
+            else:
+                time.sleep(interval)
+            remaining -= interval
+
     def run(self, max_frames: int | None = None) -> int:
         frames_processed = 0
         try:
@@ -797,7 +823,7 @@ class BirdcamPipeline:
             last_time = time.monotonic()
             while max_frames is None or frames_processed < max_frames:
                 pending = self.streams.pending if self.streams else None
-                frame = self._switch_source(pending) if pending else self.source.get_frame()
+                frame = self._switch_source(pending) if pending else self.source.get_frame(wait_on_error=False)
                 if frame is None:
                     if self.source.eof:
                         break
@@ -806,6 +832,7 @@ class BirdcamPipeline:
                     health = self._heartbeat("reconnecting")
                     if self._mjpeg:
                         self._mjpeg.update_health(health)
+                    self._wait_for_retry()
                     continue
 
                 annotated, _ = self.process_frame(frame)

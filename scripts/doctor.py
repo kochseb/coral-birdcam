@@ -23,6 +23,14 @@ from scripts.runtime_support import (
     _resolve_interpreter_api,
     edgetpu_library,
     resolve_ytdlp_command,
+    youtube_cookie_args,
+    ytdlp_environment,
+)
+
+YTDLP_UPGRADE = 'pip install -U --pre "yt-dlp[default]"'
+DENO_INSTALL = (
+    "irm https://deno.land/install.ps1 | iex" if os.name == "nt"
+    else "curl -fsSL https://deno.land/install.sh | sh"
 )
 
 
@@ -83,20 +91,49 @@ def video_checks() -> list[dict]:
             )
     except (ImportError, AttributeError, OSError, RuntimeError) as exc:
         checks.append(check("FAIL", "OpenCV FFmpeg", str(exc), "python -m pip install -r requirements.txt"))
+    env, runtime = ytdlp_environment()
     try:
         cmd = resolve_ytdlp_command()
+        js_args = ["--js-runtimes", "node"] if runtime == "node" else []
         result = subprocess.run(
-            [*cmd, "--ignore-config", "--no-cache-dir", "--version"],
+            [*cmd, "--ignore-config", "--no-cache-dir", *js_args, "--version"],
             capture_output=True,
             text=True,
             timeout=5,
             check=True,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            env={**env, "PYTHONDONTWRITEBYTECODE": "1"},
         )
         checks.append(check("OK", "yt-dlp", f"{subprocess.list2cmdline(cmd)} ({result.stdout.strip()})"))
     except (ImportError, OSError, subprocess.SubprocessError) as exc:
-        checks.append(check("WARN", "yt-dlp", str(exc), "python -m pip install -U yt-dlp"))
+        checks.append(check("WARN", "yt-dlp", str(exc), YTDLP_UPGRADE))
+    if runtime:
+        checks.append(check("OK", "YouTube JS runtime", runtime))
+    else:
+        checks.append(check(
+            "WARN", "YouTube JS runtime", "Deno and Node.js not found",
+            f"{DENO_INSTALL}\n       {YTDLP_UPGRADE}",
+        ))
+    cookies = youtube_cookie_args()
+    if cookies:
+        mode = "Browser" if cookies[0] == "--cookies-from-browser" else "File"
+        checks.append(check("OK", "YouTube cookies", f"{mode} configured"))
+    else:
+        checks.append(check("INFO", "YouTube cookies", "Anonymous (optional data/cookies.txt)"))
     return checks
+
+
+def probe_youtube() -> dict:
+    """Resolve one preset with the camera's settings. Never print the signed media URL."""
+    try:
+        from birdcam.discovery import PRESETS
+        from birdcam.sources import StreamResolutionError, resolve_stream_url
+    except (ImportError, OSError) as exc:
+        return check("FAIL", "YouTube probe", str(exc), "python -m pip install -r requirements.txt")
+    try:
+        resolve_stream_url(PRESETS[0].url)
+    except StreamResolutionError as exc:
+        return check("FAIL", "YouTube probe", exc.kind, exc.hint)
+    return check("OK", "YouTube probe", f"Resolved {PRESETS[0].title}")
 
 
 def diagnose(port: int = 8080) -> list[dict]:
@@ -155,10 +192,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="Print machine-readable checks")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--probe-youtube", action="store_true", help="Resolve one live preset online")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("Choose a port between 1 and 65535")
     checks = diagnose(args.port)
+    if args.probe_youtube:
+        checks.append(probe_youtube())
     ok = not any(item["status"] == "FAIL" for item in checks)
     if args.json:
         print(json.dumps({"ok": ok, "checks": checks}))
@@ -171,4 +211,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        pass  # diagnose() reports the missing package independently.
+    else:
+        load_dotenv(ROOT / ".env")
     sys.exit(main())

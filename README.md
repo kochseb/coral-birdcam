@@ -27,7 +27,7 @@ python3.12 -m venv .venv
 .venv/bin/python main.py --device cpu --species-device cpu --source synthetic --output mjpeg
 ```
 
-Auf einem **Intel-Mac** den zweiten Befehl durch `.venv/bin/python -m pip install tensorflow==2.16.2 "opencv-python-headless<4.12" python-dotenv requests yt-dlp` ersetzen. Das installiert die Kamera mit dem TFLite-Interpreter von TensorFlow. Auf Apple Silicon die regulären drei Befehle mit nativem ARM64-Python verwenden.
+Auf einem **Intel-Mac** den zweiten Befehl durch `.venv/bin/python -m pip install tensorflow==2.16.2 "opencv-python-headless<4.12" python-dotenv requests "yt-dlp[default]"` ersetzen. Das installiert die Kamera mit dem TFLite-Interpreter von TensorFlow. Auf Apple Silicon die regulären drei Befehle mit nativem ARM64-Python verwenden.
 
 Unter <http://127.0.0.1:8080/> sollte sich ein Punkt bewegen. Im Kameramenü einen YouTube-Stream auswählen. Mit Strg+C den Test beenden, bevor ein anderer Prozess denselben Port verwendet.
 
@@ -108,6 +108,16 @@ python scripts/birdcam_ctl.py remove-startup
 - Unter Windows suchen `stop` und `restart` per CIM auch ohne PID-Datei nach Python-Prozessen, die Birdcams `main.py` ausführen. Nach einer kurzen Frist zum regulären Beenden beendet der Controller verbliebene Treffer. Sobald die Prozesse beendet sind und der gewählte Port frei ist, wartet er drei Sekunden, damit `apex.sys` den PCIe-Zugriff freigeben kann. Bleibt der Port belegt, bricht der Neustart ab.
 - Unter Linux und macOS prüft der Controller die PID aus `data/birdcam.pid` und die Kommandozeile dieser Installation. Manuell gestartete Kameras mit Strg+C beenden. `restart --pull` ruft auf allen Systemen vor dem Stoppen `git pull --ff-only` auf, sofern der Arbeitsbaum sauber ist.
 - Der Windows-Autostart legt `CoralBirdcam.lnk` im persönlichen Autostartordner an und wartet nach der Anmeldung 20 Sekunden. Linux verwendet `~/.config/systemd/user/coral-birdcam.service`. Fehlt eine aktive Benutzersitzung, die Aktivierung nach der Anmeldung mit `systemctl --user daemon-reload` und `systemctl --user enable coral-birdcam.service` nachholen. `remove-startup` entfernt den automatischen Start. Ein laufender Dienst lässt sich separat mit `stop` beenden.
+
+### YouTube Live auf Windows, Linux und macOS
+
+`python scripts/doctor.py` prüft lokal, ob yt-dlp Deno oder Node.js findet und ob Cookies konfiguriert sind. Erst `python scripts/doctor.py --probe-youtube` testet eine Livekamera online. Der Test löst die Medienadresse auf, ohne sie auszugeben.
+
+1. Deno in Windows PowerShell mit `irm https://deno.land/install.ps1 | iex` installieren. Unter Linux und macOS `curl -fsSL https://deno.land/install.sh | sh` verwenden. Der Dienst findet Deno auch in `~/.deno/bin`. Fehlt Deno, verwendet Birdcam verfügbares Node.js.
+2. In der yt-dlp-Umgebung (auf Windows in `.venv`) mit `pip install -U --pre "yt-dlp[default]"` die aktuelle Vorabversion samt JavaScript-Komponenten installieren.
+3. Bei Bedarf eigene YouTube-Cookies im Netscape-Format als `data/cookies.txt` speichern. Birdcam verwendet die Datei automatisch, wenn sie nicht leer ist. Alternativ in `.env` entweder `YTDLP_COOKIES_FILE` oder `YTDLP_COOKIES_BROWSER=firefox` setzen. Bei `main.py` und `scripts/birdcam_ctl.py` haben `--cookies-file PFAD` bzw. `--cookies-from-browser firefox` Vorrang. Cookies wie Passwörter schützen und nur vertrauenswürdigen Nutzern Zugriff auf das Dashboard geben.
+
+Bei einer anonymen Bot-Prüfung versucht Birdcam einmal andere YouTube-Player. Bleibt die Sperre bestehen, wartet die Kamera 30, 60, 120 und danach jeweils 300 Sekunden. Ein manueller Kamerawechsel oder ein erfolgreich gelesenes Bild setzt die Wartezeit zurück. `/health.json` und `data/runtime_status.json` zeigen die Ursache in `stream_error_kind` und einen Lösungshinweis in `stream_error_hint`.
 
 ## Betrieb
 

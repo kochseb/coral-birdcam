@@ -72,3 +72,40 @@ def resolve_ytdlp_command() -> list[str]:
                 return [str(candidate)]
     binary = shutil.which("yt-dlp")
     return [binary] if binary else [sys.executable, "-m", "yt_dlp"]
+
+
+def ytdlp_environment() -> tuple[dict[str, str], str | None]:
+    """Find a JS runtime in the same PATH the detached child will inherit."""
+    env = os.environ.copy()
+    deno_bin = Path.home() / ".deno" / "bin"
+    path = env.get("PATH", "")
+    if deno_bin.is_dir() and deno_bin not in map(Path, path.split(os.pathsep)):
+        path = str(deno_bin) + (os.pathsep + path if path else "")
+        env["PATH"] = path
+    runtime = next((name for name in ("deno", "node") if shutil.which(name, path=path)), None)
+    return env, runtime
+
+
+def youtube_cookie_args() -> list[str]:
+    """Never combine browser import with file export (yt-dlp would save both)."""
+    filename = os.getenv("YTDLP_COOKIES_FILE", "").strip()
+    if filename:
+        return ["--cookies", os.path.expanduser(filename)]
+    browser = os.getenv("YTDLP_COOKIES_BROWSER", "").strip()
+    if browser:
+        return ["--cookies-from-browser", browser]
+    default = Path("data/cookies.txt")
+    try:
+        if default.is_file() and default.stat().st_size:
+            return ["--cookies", str(default)]
+    except OSError:
+        pass
+    return []
+
+
+def ytdlp_options(*, youtube: bool = True) -> tuple[list[str], dict[str, str]]:
+    env, runtime = ytdlp_environment()
+    args = ["--js-runtimes", "node"] if runtime == "node" else []
+    if youtube:
+        args += youtube_cookie_args()
+    return args, env

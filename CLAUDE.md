@@ -11,6 +11,8 @@ Use `--json` for structured checks. The doctor does not install dependencies or 
 - For `auto` and `edgetpu`, the controller prefers `.venv-tpu`, then `.venv`, then the current interpreter.
 - Run `python scripts/download_models.py` to prefetch both model variants. CPU needs plain TFLite files.
 - Keep `.env`, downloaded models, snapshots and runtime data out of commits.
+- YouTube uses Deno (including `~/.deno/bin`) or Node.js. Update with `pip install -U --pre "yt-dlp[default]"`.
+- Keep optional `data/cookies.txt` private. Use `python scripts/doctor.py --probe-youtube` only for an explicit online check.
 
 ## Service
 
@@ -22,7 +24,7 @@ Use `--json` for structured checks. The doctor does not install dependencies or 
 ## Local MJPEG API
 
 The default base URL is `http://127.0.0.1:8080`. Use JSON for POST requests.
-- `GET /health.json` reports status, FPS, active backends and TPU load.
+- `GET /health.json` reports status, FPS, active backends, TPU load, `stream_error_kind` and `stream_error_hint`.
 - `POST /api/source` accepts a public YouTube `url` and optional `city`. Poll `GET /api/streams` for completion.
 - `POST /api/settings` accepts `class_mode`, `confidence`, `tile_mode`, `species_enabled` and `species_threshold`.
 - `GET /api/session.csv` exports confirmed sightings. The in-memory session ends on restart.

@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import runpy
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -55,6 +56,7 @@ from birdcam.pipeline import (
     apply_privacy_blur,
 )
 from birdcam.sources import (
+    StreamResolutionError,
     VideoSource,
     normalize_youtube_url,
     redact_source_url,
@@ -64,7 +66,7 @@ from birdcam.sources import (
 from birdcam.tracking import Track, Tracker, _spatial_match
 from birdcam.weather import Weather, wmo_label
 from main import build_parser
-from scripts import tpu_top
+from scripts import birdcam_ctl, doctor, tpu_top
 
 
 def test_parse_ssd_outputs() -> None:
@@ -782,8 +784,8 @@ def test_discovery_validates_live_results_and_preserves_presets(monkeypatch):
     assert result[:5] == list(PRESETS) and len(result) == 6
     assert result[-1].title == "Live hummingbirds" and result[-1].is_live
     assert result[-1].url == WATCH_URL + "0a_bc-DEFG1" and result[-1].channel == "Bird Lab"
-    assert run.call_args.args[0] == [
-        "my-tools/yt-dlp",
+    assert run.call_args.args[0][0] == "my-tools/yt-dlp"
+    assert run.call_args.args[0][-5:] == [
         "--flat-playlist",
         "--dump-single-json",
         "--no-warnings",
@@ -791,6 +793,25 @@ def test_discovery_validates_live_results_and_preserves_presets(monkeypatch):
         SEARCH_URL,
     ]
     assert run.call_args.kwargs["timeout"] == 12
+
+
+def dashboard_client(server):
+    handler = server.call_args.args[1]
+
+    def request(method, path, body=None):
+        data = json.dumps(body).encode()
+        headers = (
+            f"{method} {path} HTTP/1.0\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(data)}\r\n\r\n"
+        )
+        sock = Mock()
+        sock.makefile.return_value = io.BytesIO(headers.encode() + data)
+        handler(sock, ("127.0.0.1", 1), server)
+        response = b"".join(call.args[0] for call in sock.sendall.call_args_list)
+        head, payload = response.split(b"\r\n\r\n", 1)
+        return int(head.split()[1]), json.loads(payload)
+
+    return request
 
 
 def test_dashboard_api_offline(monkeypatch, tmp_path):
@@ -808,20 +829,7 @@ def test_dashboard_api_offline(monkeypatch, tmp_path):
     mjpeg.update_health(pipeline._health("live"))
     start.assert_called_once_with(background=True)
     monkeypatch.delattr(registry, "refresh")
-    handler = server.call_args.args[1]
-
-    def request(method, path, body=None):
-        data = json.dumps(body).encode()
-        headers = (
-            f"{method} {path} HTTP/1.0\r\nContent-Type: application/json\r\n"
-            f"Content-Length: {len(data)}\r\n\r\n"
-        )
-        sock = Mock()
-        sock.makefile.return_value = io.BytesIO(headers.encode() + data)
-        handler(sock, ("127.0.0.1", 1), server)
-        response = b"".join(call.args[0] for call in sock.sendall.call_args_list)
-        head, payload = response.split(b"\r\n\r\n", 1)
-        return int(head.split()[1]), json.loads(payload)
+    request = dashboard_client(server)
 
     code, state = request("GET", "/api/streams")
     assert code == 200 and state["city"] == "Berlin"
@@ -872,6 +880,7 @@ def test_dashboard_api_offline(monkeypatch, tmp_path):
     sock = Mock()
     sock.makefile.return_value = io.BytesIO(b"GET /stream.mjpg HTTP/1.0\r\n\r\n")
     sock.sendall.side_effect = ConnectionAbortedError(10053, "disconnected")
+    handler = server.call_args.args[1]
     handler(sock, ("127.0.0.1", 1), server)
     assert sock.sendall.called
     assert "secret" not in str(state) and state["streams"][0]["url"] == state["source"]
@@ -1528,7 +1537,7 @@ def test_youtube_rejects_unsafe_pastes(url):
 
 def test_youtube_h264_selection_and_startup_metadata(monkeypatch, tmp_path):
     info = {"title": "🔴 🔴 Brooks Falls", "channel": "Katmai", "is_live": False}
-    proc = Mock(return_value=Mock(stdout=(
+    proc = Mock(return_value=Mock(stderr="", stdout=(
         "notice\nfile:///tmp/ignored\n  https://cdn.example/first.mp4  \nhttps://cdn.example/audio\n"
         "birdcam:" + json.dumps(info) + "\n"
     )))
@@ -1621,3 +1630,175 @@ def test_youtube_metadata_timeout_keeps_video_available(monkeypatch):
     active = state["streams"][0]
     assert active["title"] == "YouTube video" and active["channel"] == "Nature"
     assert active["is_live"] is False
+
+
+BOT_ERROR = "ERROR: [youtube] Sign in to confirm you're not a bot. secret-diagnostic"
+
+
+@pytest.fixture
+def blocked_youtube(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("YTDLP_BIN", "yt-dlp")
+    for name in ("YTDLP_COOKIES_FILE", "YTDLP_COOKIES_BROWSER"):
+        monkeypatch.delenv(name, raising=False)
+    run = Mock(side_effect=subprocess.CalledProcessError(1, ["yt-dlp"], stderr=BOT_ERROR))
+    monkeypatch.setattr("birdcam.sources.subprocess.run", run)
+    return run
+
+
+def test_youtube_bot_fallback_and_recovery(blocked_youtube, monkeypatch, caplog):
+    run = blocked_youtube
+    sleep = Mock()
+    monkeypatch.setattr("birdcam.sources.time.sleep", sleep)
+    source = VideoSource(PRESETS[0].url)
+    assert run.call_count == 2
+    first, second = [call.args[0] for call in run.call_args_list]
+    assert "--extractor-args" not in first
+    assert second == first[:-3] + [
+        "--extractor-args", "youtube:player_client=ios,mweb,web_embedded", *first[-3:]
+    ]
+    assert run.call_args.kwargs["capture_output"]
+    for delay in (30, 60, 120, 300, 300):
+        assert source.get_frame() is None
+        assert source.last_stream_error_kind == "youtube_bot_block"
+        sleep.assert_called_with(delay)
+    assert run.call_count == 10 and "secret-diagnostic" not in caplog.text
+
+    cap = Mock()
+    cap.read.return_value = (True, 123)
+    monkeypatch.setattr("birdcam.sources._open_network_capture", lambda url: cap)
+    blocked = run.side_effect
+    run.side_effect = [blocked, subprocess.CompletedProcess([], 0, "https://cdn.example/", "")]
+    assert source.get_frame() == 123 and source.last_stream_error_kind is None
+    source.release()
+    run.side_effect = blocked
+    assert source.get_frame() is None
+    sleep.assert_called_with(30)
+
+
+def test_failed_alternate_client_preserves_bot_cooldown(blocked_youtube):
+    blocked_youtube.side_effect = [blocked_youtube.side_effect, subprocess.TimeoutExpired("yt-dlp", 15)]
+    with pytest.raises(StreamResolutionError) as error:
+        resolve_stream_url(PRESETS[0].url)
+    assert error.value.kind == "youtube_bot_block" and blocked_youtube.call_count == 2
+
+
+def test_youtube_block_health_and_interruptible_switch(blocked_youtube, tmp_path, monkeypatch):
+    server = Mock()
+    monkeypatch.setattr("birdcam.pipeline.DashboardHTTPServer", server)
+    monkeypatch.setattr("birdcam.pipeline.Weather", Mock(return_value=Mock(text="")))
+    camera = VideoSource(PRESETS[0].url)
+    pipeline = BirdcamPipeline(
+        camera, BirdDetector(mock=True), output_mode="mjpeg", city_name="",
+        data_dir=tmp_path, snapshots_dir=tmp_path / "shots",
+    )
+    registry = pipeline.streams
+    monkeypatch.setattr(registry, "refresh", Mock())
+    real_wait = registry.switch_event.wait
+
+    def switch_during_backoff(interval):
+        request = dashboard_client(server)
+        health = request("GET", "/health.json")[1]
+        disk = json.loads(pipeline.status_path.read_text())
+        for report in (health, disk):
+            assert report["stream_error_kind"] == "youtube_bot_block"
+            assert "data/cookies.txt" in report["stream_error_hint"]
+            assert "secret-diagnostic" not in str(report)
+        assert camera.retry_delay == 30
+        assert request("POST", "/api/source", {"url": PRESETS[1].url})[0] == 202
+        assert request("GET", "/health.json")[1]["stream_error_kind"] is None
+        return real_wait(0)
+
+    wait = Mock(side_effect=switch_during_backoff)
+    monkeypatch.setattr(registry.switch_event, "wait", wait)
+    monkeypatch.setattr("birdcam.pipeline.VideoSource", lambda url: VideoSource("synthetic"))
+    assert pipeline.run(max_frames=1) == 1
+    wait.assert_called_once()
+    assert not registry.switch_event.is_set() and blocked_youtube.call_count == 2
+    assert camera.retry_delay == 0 and camera.last_stream_error_kind is None
+    assert json.loads(pipeline.status_path.read_text())["stream_error_hint"] == ""
+
+
+@pytest.mark.parametrize(("stderr", "kind"), [
+    ("WARNING: No supported JavaScript runtime could be found.", "youtube_missing_js_runtime"),
+    ("ERROR: This live event will begin in 2 hours", "stream_offline"),
+    ("ERROR: Unable to download webpage: Connection timed out", "network_error"),
+])
+def test_youtube_non_bot_errors_do_not_retry(blocked_youtube, stderr, kind):
+    blocked_youtube.side_effect.stderr = stderr
+    with pytest.raises(StreamResolutionError) as error:
+        resolve_stream_url(PRESETS[0].url)
+    assert error.value.kind == kind and error.value.hint
+    assert blocked_youtube.call_count == 1
+
+
+def test_youtube_service_path_and_cookies(blocked_youtube, tmp_path, monkeypatch):
+    run = blocked_youtube
+    deno_bin = tmp_path / ".deno" / "bin"
+    deno_bin.mkdir(parents=True)
+    for binary in (deno_bin / "deno", tmp_path / "node"):
+        if os.name == "nt":
+            binary = binary.with_suffix(".exe")
+        binary.touch()
+        binary.chmod(0o755)
+    cookies = Path("data/cookies.txt")
+    cookies.parent.mkdir()
+    cookies.write_text("test-only")
+    with pytest.raises(StreamResolutionError):
+        resolve_stream_url(PRESETS[0].url)
+    assert run.call_count == 1
+    assert os.environ["PATH"] == str(tmp_path)
+
+    run.side_effect = None
+    run.return_value = subprocess.CompletedProcess([], 0, '{"entries":[]}', "")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(deno_bin), str(tmp_path)]))
+    discover_streams()
+    for call in run.call_args_list:
+        assert call.kwargs["env"]["PATH"].split(os.pathsep) == [str(deno_bin), str(tmp_path)]
+        args = call.args[0]
+        assert args[1:3] == ["--cookies", str(cookies)]
+        assert "--js-runtimes" not in args and "--extractor-args" not in args
+
+    deno_bin.rename(tmp_path / "disabled")
+    cookies.write_text("")
+    discover_streams()
+    assert run.call_args.args[0][1:3] == ["--js-runtimes", "node"]
+    assert "--cookies" not in run.call_args.args[0]
+
+
+@pytest.mark.parametrize(("name", "flag", "value"), [
+    ("YTDLP_COOKIES_BROWSER", "--cookies-from-browser", "firefox"),
+    ("YTDLP_COOKIES_FILE", "--cookies-file", "my private file.txt"),
+])
+def test_youtube_explicit_cookies(blocked_youtube, monkeypatch, tmp_path, name, flag, value):
+    monkeypatch.setenv(name, value)
+    Path("data").mkdir()
+    Path("data/cookies.txt").write_text("unused")
+    with pytest.raises(StreamResolutionError):
+        resolve_stream_url(PRESETS[0].url)
+    assert blocked_youtube.call_count == 1
+    expected = "--cookies" if flag == "--cookies-file" else flag
+    assert blocked_youtube.call_args.args[0][1:3] == [expected, value]
+    assert str(Path("data/cookies.txt")) not in blocked_youtube.call_args.args[0]
+    monkeypatch.setattr(birdcam_ctl, "DATA", tmp_path)
+    start = Mock(return_value=0)
+    monkeypatch.setattr(birdcam_ctl, "start", start)
+    assert birdcam_ctl.main(["start", flag, value]) == 0
+    forwarded = start.call_args.args[1]
+    assert forwarded == [flag, value]
+    parsed = build_parser().parse_args(forwarded)
+    assert getattr(parsed, flag[2:].replace("-", "_")) == value
+
+
+def test_doctor_youtube_offline(blocked_youtube):
+    blocked_youtube.side_effect = None
+    blocked_youtube.return_value = subprocess.CompletedProcess([], 0, "test-version", "")
+    checks = {item["name"]: item for item in doctor.video_checks()}
+    warning = checks["YouTube JS runtime"]
+    assert warning["status"] == "WARN" and doctor.DENO_INSTALL in warning["fix"]
+    assert 'pip install -U --pre "yt-dlp[default]"' in warning["fix"]
+    assert checks["YouTube cookies"]["status"] == "INFO"
+    assert blocked_youtube.call_count == 1 and "--version" in blocked_youtube.call_args.args[0]

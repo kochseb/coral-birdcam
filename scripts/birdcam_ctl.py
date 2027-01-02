@@ -444,9 +444,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("action", choices=ACTIONS)
     parser.add_argument("--device", choices=("auto", "edgetpu", "cpu"), default="auto")
     parser.add_argument("--port", type=int, default=8080)
+    cookies = parser.add_mutually_exclusive_group()
+    cookies.add_argument("--cookies-file", help="Netscape cookie file for YouTube")
+    cookies.add_argument("--cookies-from-browser", help="Import YouTube cookies via yt-dlp, e.g. firefox")
     parser.add_argument("--delay", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--pull", action="store_true", help="Update a clean checkout before restarting")
     args, extra = parser.parse_known_args(argv)
+    if args.cookies_file:
+        extra.extend(["--cookies-file", args.cookies_file])
+    if args.cookies_from_browser:
+        extra.extend(["--cookies-from-browser", args.cookies_from_browser])
     if not 1 <= args.port <= 65535 or args.delay < 0:
         parser.error("Expected a valid port and a nonnegative delay")
     if extra and args.action in ("status", "stop", "remove-startup"):
