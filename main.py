@@ -3,9 +3,13 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import signal
 import sys
+from pathlib import Path
 
 from dotenv import load_dotenv
+
+from scripts import download_models
 
 # Windows OpenCV can read FFmpeg settings as soon as cv2 is imported.
 if __name__ == "__main__":
@@ -19,19 +23,38 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 logger = logging.getLogger(__name__)
 
 
-def _resolve_model_path(explicit_model: str | None) -> str | None:
-    if explicit_model:
-        return explicit_model
-    env_model = os.getenv("MODEL_PATH")
-    if env_model:
-        return env_model
-    for candidate in (
-        "models/ssd_mobilenet_v2_coco_quant_postprocess_edgetpu.tflite",
-        "models/ssd_mobilenet_v2_coco_quant_postprocess.tflite",
+CPU_MODEL = Path("models") / download_models.CPU_MODEL
+TPU_MODEL = Path("models") / download_models.TPU_MODEL
+COCO_LABELS = Path("models/coco_labels.txt")
+
+
+def _custom_model(args: argparse.Namespace) -> bool:
+    path = args.model or os.getenv("MODEL_PATH")
+    return bool(path and Path(path).resolve() not in (CPU_MODEL.resolve(), TPU_MODEL.resolve()))
+
+
+def _bootstrap_models(args: argparse.Namespace) -> None:
+    if (
+        args.no_auto_download or args.mock_detector or args.model is not None or _custom_model(args)
+        or Path(args.labels).resolve() != COCO_LABELS.resolve()
+        or args.species_model is not None or args.species_labels is not None
     ):
-        if os.path.isfile(candidate):
-            return candidate
-    return env_model
+        return
+    cpu_only = args.device == "cpu" and (args.no_species or args.species_device == "cpu")
+    files = download_models.model_files(cpu_only=cpu_only, species=not args.no_species)
+    missing = download_models.missing_files("models", files)
+    if missing:
+        logger.info("First-run setup: fetching %d missing model/label file(s) in models/", len(missing))
+        download_models.download_models("models", files)
+
+
+def _resolve_model_path(explicit_model: str | None) -> str | None:
+    if explicit_model or os.getenv("MODEL_PATH"):
+        return explicit_model or os.getenv("MODEL_PATH")
+    for candidate in (TPU_MODEL, CPU_MODEL):
+        if candidate.is_file() and candidate.stat().st_size:
+            return str(candidate)
+    return None
 
 
 def _resolve_source(explicit_source: str | None) -> str:
@@ -57,6 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--port", type=int, default=int(os.getenv("MJPEG_PORT", "8080")), help="MJPEG HTTP port"
     )
+    parser.add_argument("--no-auto-download", action="store_true", help="Never fetch missing default models")
     parser.add_argument("--model", default=None, help="Path to TFLite model")
     parser.add_argument(
         "--labels", default=os.getenv("LABELS_PATH", "models/coco_labels.txt"), help="Path to labels file"
@@ -98,6 +122,26 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _service_shutdown() -> None:
+    """Let the pipeline's KeyboardInterrupt handler release the camera and publish stopped."""
+    if os.name != "nt":
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
+        return
+    import _thread
+    import threading
+    import time
+
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    marker = Path(__file__).resolve().parent / "data" / "birdcam.stop"
+
+    def wait_for_stop():
+        while not marker.is_file():
+            time.sleep(0.25)
+        _thread.interrupt_main()
+
+    threading.Thread(target=wait_for_stop, daemon=True).start()
+
+
 def main() -> None:
     from birdcam.classifier import DEFAULT_LABELS, BirdSpeciesClassifier
     from birdcam.detector import BirdDetector
@@ -108,6 +152,7 @@ def main() -> None:
 
     source_uri = _resolve_source(args.source)
     configure_ffmpeg_logging(source_uri, args.verbose_ffmpeg)
+    _bootstrap_models(args)
     model_path = _resolve_model_path(args.model)
     detector = BirdDetector(
         model_path=model_path,
@@ -115,6 +160,7 @@ def main() -> None:
         device=args.device,
         labels_path=args.labels,
         mock=args.mock_detector,
+        allow_cpu_sibling=not _custom_model(args),
     )
     classifier = None
     if not args.no_species:
@@ -146,9 +192,15 @@ def main() -> None:
         class_mode=args.class_mode,
         tile_mode=args.tile_mode,
     )
+    if os.getenv("BIRDCAM_SERVICE") == "1":
+        _service_shutdown()
     processed = pipeline.run(max_frames=args.max_frames)
     logger.info("Processed %d frames (backend=%s, output=%s).", processed, detector.backend, args.output)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (FileNotFoundError, ImportError, ValueError) as exc:
+        logger.error("%s Run python scripts/doctor.py for setup checks.", exc)
+        sys.exit(1)

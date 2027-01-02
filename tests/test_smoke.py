@@ -562,9 +562,9 @@ def test_ffmpeg_options_and_overrides(monkeypatch):
 def test_ytdlp_dual_venv(tmp_path, monkeypatch):
     monkeypatch.delenv("YTDLP_BIN", raising=False)
     monkeypatch.setattr(sys, "prefix", str(tmp_path / ".venv-tpu"))
-    monkeypatch.setattr("birdcam.sources.__file__", str(tmp_path / "birdcam" / "sources.py"))
+    monkeypatch.setattr("scripts.runtime_support.__file__", str(tmp_path / "scripts" / "runtime_support.py"))
     which = Mock(return_value="system-yt-dlp")
-    monkeypatch.setattr("birdcam.sources.shutil.which", which)
+    monkeypatch.setattr("scripts.runtime_support.shutil.which", which)
     assert resolve_ytdlp_command() == ["system-yt-dlp"]
     which.return_value = None
     assert resolve_ytdlp_command() == [sys.executable, "-m", "yt_dlp"]

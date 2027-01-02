@@ -2,7 +2,34 @@
 
 Zweistufige Vogelerkennung für Windows und Linux mit Coral EdgeTPU oder CPU. SSD oder YOLO erkennt Vögel, ein optionales iNaturalist-Modell bestimmt die Art. Die Klassifikation läuft in einem Worker-Thread mit höchstens zwei wartenden Bildausschnitten.
 
-## Installation
+## Schnellstart auf einem CPU-Laptop
+
+Python 3.12 und eine Kopie dieses Repositorys genügen. Die Befehle im Projektverzeichnis ausführen. Beim ersten Start holt Birdcam fehlende Standardmodelle und Labels aus [Coral test_data](https://github.com/google-coral/test_data). Ein separater Download ist optional.
+
+**Windows 11 mit PowerShell**
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe scripts\birdcam_ctl.py start --device cpu --species-device cpu --source synthetic
+.\.venv\Scripts\python.exe scripts\doctor.py
+```
+
+**Linux**
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python scripts/birdcam_ctl.py start --device cpu --species-device cpu --source synthetic
+python scripts/doctor.py
+```
+
+Das Dashboard unter <http://127.0.0.1:8080/> öffnen. Die Testquelle zeigt einen bewegten Punkt. Im Kameramenü einen öffentlichen Stream auswählen oder beim Start `--source synthetic` durch eine YouTube-URL, eine RTSP-Quelle oder `0` für die Webcam ersetzen. Ohne `--source` verwendet Birdcam die Quelle aus der Umgebung bzw. aus `.env` und sonst die Testquelle.
+
+**Offline-Betrieb** · Vorab `python scripts/download_models.py` ausführen. Für reine CPU-Installationen genügen `python scripts/download_models.py --cpu-only` und beim Start `--device cpu --species-device cpu`. Mit `--no-auto-download` unterbleibt der Modell-Download. Auch bei `--mock-detector`, explizitem `--model` oder benutzerdefinierten Modell- und Labelpfaden lädt Birdcam keine Standarddateien nach. Bei einem eigenen CPU-Modell die normale `.tflite`-Datei angeben. Dateien mit der Endung `_edgetpu.tflite` benötigen den Coral.
+
+## Installation mit Coral EdgeTPU
 
 Unter Windows 11 die Coral-Treiber und die Edge TPU Runtime installieren, sodass `edgetpu.dll` im Suchpfad liegt. PowerShell im Projektverzeichnis öffnen. Das Beispiel trennt den Kameraprozess in `.venv-tpu` vom MCP-Server in `.venv`.
 
@@ -32,6 +59,27 @@ python -m pip install -r requirements.txt
 python scripts/download_models.py
 python main.py --source clip.mp4 --device cpu --species-device cpu
 ```
+
+## Diagnose und Hintergrunddienst
+
+`python scripts/doctor.py` prüft die aktive Python-Umgebung, Interpreter und Delegate, Modell- und Labeldateien, OpenCV mit FFmpeg, yt-dlp und Port 8080. Die Diagnose installiert und startet nichts. Für einen anderen Port `--port 8181` ergänzen. `--json` liefert maschinenlesbare Ergebnisse. Der Exitcode ist 1 bei `FAIL`, sonst 0. Ein fehlender Coral ist für CPU-Nutzer nur eine Warnung. Auf Windows die Diagnose mit der Python-Datei der gewünschten Umgebung starten, zum Beispiel `.\.venv-tpu\Scripts\python.exe scripts\doctor.py`.
+
+Der Controller benötigt nur die Python-Standardbibliothek. Er wählt für `auto` und `edgetpu` zuerst `.venv-tpu`, für `cpu` direkt `.venv` und sonst den aufrufenden Interpreter. Unter PowerShell kann `.\scripts\birdcam_ctl.ps1` den Aufruf `python scripts/birdcam_ctl.py` ersetzen. Die folgenden Beispiele sind einzelne Aktionen.
+
+```bash
+python scripts/birdcam_ctl.py status
+python scripts/birdcam_ctl.py start --source "https://www.youtube.com/watch?v=x10vL6_47Dw"
+python scripts/birdcam_ctl.py restart --device cpu --species-device cpu
+python scripts/birdcam_ctl.py restart --pull
+python scripts/birdcam_ctl.py stop
+python scripts/birdcam_ctl.py install-startup --device auto
+python scripts/birdcam_ctl.py remove-startup
+```
+
+- Der Dienst verwendet MJPEG. Bei abweichendem Port bei jeder Aktion dasselbe `--port` angeben. Gewünschte Kamera- und Geräteoptionen bei Neustart und Autostart erneut angeben. Zugangsdaten für private Kameras in der lokalen `.env` aufbewahren. Argumente können in der Prozessliste und im Autostart sichtbar sein.
+- `start` wartet bis zu 15 Sekunden auf `/health.json`. Ein großer Erstdownload kann länger dauern. In diesem Fall später `status` prüfen. Der Controller zeigt bei Startfehlern die letzten 20 Logzeilen aus `data/birdcam_service.log`. Beim Start rotiert eine Datei über 5 MiB nach `.log.old`.
+- Nur ein über `data/birdcam.pid` und die Kommandozeile bestätigter Prozess dieser Installation wird beendet. Eine manuell gestartete Kamera im ursprünglichen Terminal mit Strg+C stoppen. `restart --pull` ruft vor dem Stoppen `git pull --ff-only` auf, sofern der Arbeitsbaum sauber ist.
+- Der Windows-Autostart legt `CoralBirdcam.lnk` im persönlichen Autostartordner an und wartet nach der Anmeldung 20 Sekunden. Linux verwendet `~/.config/systemd/user/coral-birdcam.service`. Fehlt eine aktive Benutzersitzung, die Aktivierung nach der Anmeldung mit `systemctl --user daemon-reload` und `systemctl --user enable coral-birdcam.service` nachholen. `remove-startup` entfernt den automatischen Start. Ein laufender Dienst lässt sich separat mit `stop` beenden.
 
 ## Betrieb
 

@@ -4,12 +4,10 @@ import json
 import logging
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
 from urllib.parse import parse_qs, urlparse, urlsplit
 
 # Windows OpenCV may cache the native FFmpeg level at import time.
@@ -17,6 +15,8 @@ os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "32" if "--verbose-ffmpeg" in sy
 
 import cv2
 import numpy as np
+
+from scripts.runtime_support import resolve_ytdlp_command
 
 logger = logging.getLogger(__name__)
 
@@ -108,24 +108,6 @@ def _open_network_capture(url: str) -> cv2.VideoCapture:
         finally:
             if temporary:
                 os.environ.pop(key, None)
-
-
-def resolve_ytdlp_command() -> list[str]:
-    override = os.getenv("YTDLP_BIN")
-    if override:
-        return [override]
-    prefix = Path(sys.prefix)
-    for root in (
-        prefix.parent / ".venv",
-        Path(__file__).resolve().parents[1] / ".venv",
-        prefix,
-    ):
-        for relative in ("Scripts/yt-dlp.exe", "bin/yt-dlp"):
-            candidate = root / relative
-            if candidate.is_file():
-                return [str(candidate)]
-    binary = shutil.which("yt-dlp")
-    return [binary] if binary else [sys.executable, "-m", "yt_dlp"]
 
 
 def resolve_stream_url(source: str, metadata: dict | None = None) -> str:

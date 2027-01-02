@@ -1,17 +1,17 @@
 from __future__ import annotations
 
-import ctypes
 import logging
 import os
 import platform
 import threading
 import time
-from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any
 
 import cv2
 import numpy as np
+
+from scripts.runtime_support import _resolve_interpreter_api, edgetpu_library
 
 logger = logging.getLogger(__name__)
 
@@ -114,47 +114,6 @@ def load_labels(labels_path: str | None, layout: str = "yolo") -> dict[int, str]
     if layout == "yolo" and parsed == DEFAULT_COCO_90_LABELS:
         return fallback
     return parsed or fallback
-
-
-def _resolve_interpreter_api() -> tuple[Any, Callable[[str], Any] | None]:
-    # Lookup order: ai_edge_litert -> tflite_runtime -> tensorflow.lite
-    try:
-        from ai_edge_litert import interpreter as litert_interp  # type: ignore
-
-        def load_litert_delegate(library: str) -> Any:
-            # LiteRT's Delegate finalizer assumes the library was loaded. Check
-            # first so an absent runtime raises just the original loader error.
-            ctypes.pydll.LoadLibrary(library)
-            return litert_interp.load_delegate(library)
-
-        loader = load_litert_delegate if hasattr(litert_interp, "load_delegate") else None
-        return litert_interp.Interpreter, loader
-    except (ImportError, OSError):
-        pass
-
-    try:
-        import tflite_runtime.interpreter as tflite_interp  # type: ignore
-
-        return tflite_interp.Interpreter, getattr(tflite_interp, "load_delegate", None)
-    except (ImportError, OSError):
-        pass
-
-    try:
-        import tensorflow as tf  # type: ignore
-
-        return tf.lite.Interpreter, getattr(tf.lite, "experimental", None) and getattr(
-            tf.lite.experimental, "load_delegate", None
-        )
-    except ImportError as exc:
-        raise ImportError(
-            "No TFLite interpreter found. Install ai-edge-litert, tflite-runtime, or tensorflow."
-        ) from exc
-
-
-def edgetpu_library() -> str:
-    return {"Windows": "edgetpu.dll", "Darwin": "libedgetpu.1.dylib"}.get(
-        platform.system(), "libedgetpu.so.1"
-    )
 
 
 def _quantization(detail: dict[str, Any]) -> tuple[float, int] | None:
@@ -329,6 +288,7 @@ class BirdDetector:
         nms_threshold: float = 0.45,
         enable_privacy_blur: bool = False,
         privacy_threshold: float = 0.55,
+        allow_cpu_sibling: bool = True,
     ) -> None:
         self.model_path = str(model_path or "")
         self.confidence_threshold = confidence_threshold
@@ -350,10 +310,15 @@ class BirdDetector:
         self.layout = "mock" if mock else "unknown"
 
         if not self.mock:
-            self._load_model()
+            self._load_model(allow_cpu_sibling)
             self.ready = True
 
-    def _load_model(self) -> None:
+    def _load_model(self, allow_cpu_sibling: bool = True) -> None:
+        compiled = self.model_path.endswith("_edgetpu.tflite")
+        cpu_path = self.model_path.removesuffix("_edgetpu.tflite") + ".tflite"
+        if compiled and allow_cpu_sibling and not os.path.isfile(self.model_path) and os.path.isfile(cpu_path):
+            self.model_path = cpu_path
+            compiled = False
         if not self.model_path or not os.path.isfile(self.model_path):
             raise FileNotFoundError(
                 "Missing TFLite model. Run python scripts/download_models.py or use --mock-detector."
@@ -381,8 +346,13 @@ class BirdDetector:
                 self.interpreter = None
 
         if self.interpreter is None:
-            if self.model_path.endswith("_edgetpu.tflite"):
-                self.model_path = self.model_path.removesuffix("_edgetpu.tflite") + ".tflite"
+            if compiled:
+                if not allow_cpu_sibling:
+                    raise ValueError(
+                        "The selected --model requires an EdgeTPU. For CPU use the plain .tflite model."
+                    )
+                self.model_path = cpu_path
+                logger.info("Using CPU model %s instead of the EdgeTPU-compiled file", cpu_path)
                 if not os.path.isfile(self.model_path):
                     raise FileNotFoundError(
                         "CPU model missing. Run python scripts/download_models.py or use --mock-detector."
